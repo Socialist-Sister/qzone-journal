@@ -1,11 +1,11 @@
 const { app, BrowserWindow, dialog, nativeImage } = require("electron");
 const fs = require("node:fs/promises");
 const path = require("node:path");
-const { randomUUID } = require("node:crypto");
+const { atomicWrite } = require("../storage.cjs");
 const { ArchiveStore } = require("../archive/store.cjs");
-const { buildExportModel, defaultMediaResolver, renderDocxExport, renderHtmlExport, sanitizeExportOptions } = require("../archive/exporter.cjs");
+const { buildExportModel, defaultMediaResolver, renderDocxExport, writeHtmlExport, sanitizeExportOptions } = require("../archive/exporter.cjs");
 const { getActiveQzoneAccountId } = require("../qzone-session.cjs");
-const { readArchiveIndex, assertArchiveRoot, readArchiveIdentity } = require("./archives.cjs");
+const { readArchiveIndex, assertArchiveRoot, readOwnedManifest, readArchiveIdentity } = require("./archives.cjs");
 
 const exportJobs = new Set();
 function sendArchiveExportProgress(sender, payload) {
@@ -24,29 +24,8 @@ function exportFileName(value) {
     .slice(0, 80) || "QQ空间档案";
 }
 
-async function atomicWriteExport(target, bytes) {
-  const temporary = `${target}.${randomUUID()}.tmp`;
-  const previous = `${target}.${randomUUID()}.previous`;
-  let movedPrevious = false;
-  await fs.mkdir(path.dirname(target), { recursive: true });
-  await fs.writeFile(temporary, bytes, { mode: 0o600 });
-  try {
-    await fs.rename(target, previous);
-    movedPrevious = true;
-  } catch (error) {
-    if (error?.code !== "ENOENT") {
-      await fs.rm(temporary, { force: true });
-      throw error;
-    }
-  }
-  try {
-    await fs.rename(temporary, target);
-  } catch (error) {
-    await fs.rm(temporary, { force: true });
-    if (movedPrevious) await fs.rename(previous, target).catch(() => undefined);
-    throw error;
-  }
-  if (movedPrevious) await fs.rm(previous, { force: true }).catch(() => undefined);
+function atomicWriteExport(target, bytes) {
+  return atomicWrite(target, (temporary) => fs.writeFile(temporary, bytes, { mode: 0o600 }));
 }
 
 function createExportMediaResolver(format) {
@@ -73,12 +52,13 @@ function createExportMediaResolver(format) {
   };
 }
 
-async function renderPdfExport(html, target) {
+async function renderPdfExport(options, target, onPrint) {
   const temporaryDirectory = await fs.mkdtemp(path.join(app.getPath("temp"), "qzone-journal-export-"));
   const htmlPath = path.join(temporaryDirectory, "archive.html");
   let printWindow = null;
   try {
-    await fs.writeFile(htmlPath, html, { encoding: "utf8", mode: 0o600 });
+    await writeHtmlExport(htmlPath, options);
+    onPrint();
     printWindow = new BrowserWindow({
       show: false,
       paintWhenInitiallyHidden: true,
@@ -109,9 +89,11 @@ async function exportLatestArchive(sender, owner, input = {}) {
     const accountIndex = index.byAccount[accountId];
     if (!accountIndex?.archiveRoot) throw new Error("当前账号还没有可导出的本地档案");
     const archiveRoot = await assertArchiveRoot(accountIndex.archiveRoot);
+    const manifest = await readOwnedManifest(archiveRoot, accountIndex.uin);
+    if (!manifest) throw new Error("档案清单不存在");
     const store = new ArchiveStore(archiveRoot);
     const entries = await store.readEntries();
-    const identity = await readArchiveIdentity(archiveRoot, entries);
+    const identity = await readArchiveIdentity(archiveRoot, entries, manifest);
     const ownerNickname = identity.nickname || accountIndex.nickname || "QQ 空间";
     const profileName = `${ownerNickname}的空间`;
     const model = buildExportModel({ entries, profileName, ownerNickname, options });
@@ -132,10 +114,14 @@ async function exportLatestArchive(sender, owner, input = {}) {
       : path.resolve(`${result.filePath}.${extension}`);
     sendArchiveExportProgress(sender, { progress: 8, phase: "reading", message: `正在整理 ${model.counts.entries} 条档案内容…` });
     const mediaResolver = createExportMediaResolver(options.format);
+    let lastProgress = -1;
     const onMediaProgress = ({ completed, total }) => {
       const ratio = total ? completed / total : 1;
+      const progress = 12 + Math.round(ratio * 55);
+      if (progress === lastProgress) return;
+      lastProgress = progress;
       sendArchiveExportProgress(sender, {
-        progress: 12 + Math.round(ratio * 55),
+        progress,
         phase: "media",
         message: total ? `正在处理配图 ${completed}/${total}…` : "档案中没有需要处理的配图",
       });
@@ -145,13 +131,13 @@ async function exportLatestArchive(sender, owner, input = {}) {
       sendArchiveExportProgress(sender, { progress: 86, phase: "writing", message: "正在写入 Word 文档…" });
       await atomicWriteExport(target, document);
     } else {
-      const html = await renderHtmlExport({ model, archiveRoot, mediaResolver, onMediaProgress });
+      const htmlOptions = { model, archiveRoot, mediaResolver, onMediaProgress };
       if (options.format === "html") {
-        sendArchiveExportProgress(sender, { progress: 86, phase: "writing", message: "正在写入离线 HTML…" });
-        await atomicWriteExport(target, html);
+        await writeHtmlExport(target, htmlOptions);
       } else {
-        sendArchiveExportProgress(sender, { progress: 76, phase: "printing", message: "正在排版并生成 PDF…" });
-        await renderPdfExport(html, target);
+        await renderPdfExport(htmlOptions, target, () => {
+          sendArchiveExportProgress(sender, { progress: 76, phase: "printing", message: "正在排版并生成 PDF…" });
+        });
       }
     }
     sendArchiveExportProgress(sender, { progress: 100, phase: "complete", message: "档案导出完成" });

@@ -10,7 +10,7 @@ function SettingsView({ section, onSectionChange, aiConfig, onAiConfigChange, ar
   const [anonymous, setAnonymous] = useState(readExportAnonymizePreference);
   const [notice, setNotice] = useState("");
   const [backupDirectory, setBackupDirectory] = useState("文档/空间备份");
-  const [appVersion, setAppVersion] = useState("0.7.0-alpha");
+  const [appVersion, setAppVersion] = useState("0.8.0");
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [updateResult, setUpdateResult] = useState(null);
   const [providerEditor, setProviderEditor] = useState(null);
@@ -288,7 +288,7 @@ function SettingsView({ section, onSectionChange, aiConfig, onAiConfigChange, ar
               <h2>常规</h2>
               <div className="settings-list">
                 <label>
-                  <div><strong>自动提醒增量备份</strong><span>计划功能；当前 Alpha 不会在后台自动登录或提醒</span></div>
+                  <div><strong>自动提醒增量备份</strong><span>计划功能，当前版本不会在后台自动登录或提醒</span></div>
                   <input type="checkbox" checked={autoBackup} onChange={(event) => setAutoBackup(event.target.checked)} disabled />
                 </label>
                 <div className="settings-row settings-directory-row">
@@ -348,7 +348,7 @@ function SettingsView({ section, onSectionChange, aiConfig, onAiConfigChange, ar
                   <div className="ai-field-list">
                     <label><span>服务名称</span><input type="text" value={providerEditor.name} onChange={(event) => updateProviderDraft("name", event.target.value)} placeholder="例如：OpenAI / DeepSeek / 本地模型" autoComplete="organization" /></label>
                     <label><span>服务地址</span><input type="url" value={providerEditor.baseUrl} onChange={(event) => updateProviderDraft("baseUrl", event.target.value)} placeholder="例如：https://api.openai.com/v1" autoComplete="url" /><small>填写兼容 Chat Completions 的 API 根地址，不包含 /chat/completions。</small></label>
-                    <label><span>API Key</span><div className="ai-key-input"><Key size={18} /><input type="password" value={providerEditor.apiKey} onChange={(event) => updateProviderDraft("apiKey", event.target.value)} placeholder={providerEditor.maskedKey || "输入 API Key"} autoComplete="new-password" /></div><small>{providerEditor.id ? "留空将继续使用已安全保存的密钥。" : "仅由桌面端加密后保存在本机，不会写入档案。"}</small></label>
+                    <label><span>API Key</span><div className="ai-key-input"><Key size={18} /><input type="password" value={providerEditor.apiKey} onChange={(event) => updateProviderDraft("apiKey", event.target.value)} placeholder={providerEditor.maskedKey || "输入 API Key"} autoComplete="new-password" /></div><small>{providerEditor.id ? "地址不变时可留空。更换服务地址后请重新填写密钥。" : "仅由桌面端加密后保存在本机，不会写入档案。"}</small></label>
                     <div className="model-field">
                       <span>模型名称</span>
                       <div className="model-entry-row"><input type="text" value={manualModel} onChange={(event) => setManualModel(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); addManualModel(); } }} placeholder="输入模型 ID 后添加" /><button type="button" onClick={addManualModel} disabled={testingAi || !manualModel.trim()}><Plus size={15} />添加</button><button type="button" onClick={detectModels} disabled={testingAi || detectingModels || !providerEditor.baseUrl.trim()}>{detectingModels ? <LoadingSpinner size={15} /> : <ArrowsClockwise size={15} />}自动检测</button></div>
@@ -439,7 +439,7 @@ function SettingsView({ section, onSectionChange, aiConfig, onAiConfigChange, ar
               </article>
 
               <article className="settings-card about-license-card">
-                <div><h2>开源与许可</h2><p>项目以 MIT License 开源；当前为早期 Alpha，请在使用前阅读仓库中的能力边界与免责声明。</p></div>
+                <div><h2>开源与许可</h2><p>项目以 MIT License 开源。请在使用前阅读仓库中的能力边界与免责声明。</p></div>
                 <button className="outline-action" type="button" onClick={() => openProjectPage()}>查看项目说明</button>
               </article>
             </div>

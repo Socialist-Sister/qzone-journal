@@ -1,6 +1,6 @@
 {
   "name": "qzone-journal",
-  "version": "0.7.0-alpha",
+  "version": "0.8.0",
   "description": "Local-first QQ Space archive desktop application.",
   "author": "QZone Journal Contributors",
   "license": "MIT",
@@ -27,7 +27,7 @@
     "release:metadata": "node scripts/generate-release-metadata.mjs",
     "preview": "vite preview",
     "test:desktop": "pnpm run build:web && electron tests/electron-smoke.cjs",
-    "test:collector": "electron tests/collector-process-smoke.cjs",
+    "test:collector": "electron tests/collector-process-smoke.cjs && node --test tests/collector-scheduling.test.cjs && electron tests/collector-speed-smoke.cjs",
     "test:session": "electron tests/qzone-session-smoke.cjs",
     "test:archive": "node --test tests/archive-store.test.cjs tests/archive-exporter.test.cjs tests/qzone-parser.test.cjs tests/relative-time.test.mjs",
     "test:export": "electron tests/export-artifact-smoke.cjs",

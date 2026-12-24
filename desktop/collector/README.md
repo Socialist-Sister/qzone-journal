@@ -4,7 +4,7 @@ QQ Space collection runs outside the React renderer.
 
 The collector host now owns:
 
-- a shared persistent Electron session for authenticated network requests;
+- a temporary per-account Electron session shared with the login window for authenticated network requests;
 - rate limiting, retries, checkpoints, and incremental cursors;
 - normalization into versioned local records;
 - media downloads and integrity checks;

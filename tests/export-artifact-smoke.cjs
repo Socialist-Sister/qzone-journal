@@ -5,7 +5,7 @@ const {
   buildExportModel,
   defaultMediaResolver,
   renderDocxExport,
-  renderHtmlExport,
+  writeHtmlExport,
 } = require("../desktop/archive/exporter.cjs");
 
 async function run() {
@@ -56,11 +56,10 @@ async function run() {
     const image = nativeImage.createFromBuffer(resolved.data);
     return { ...resolved, ...image.getSize() };
   };
-  const html = await renderHtmlExport({ model, archiveRoot, mediaResolver });
   const htmlPath = path.join(outputRoot, "archive-sample.html");
   const docxPath = path.join(outputRoot, "archive-sample.docx");
   const pdfPath = path.join(outputRoot, "archive-sample.pdf");
-  await fs.writeFile(htmlPath, html, "utf8");
+  await writeHtmlExport(htmlPath, { model, archiveRoot, mediaResolver });
   await fs.writeFile(docxPath, await renderDocxExport({ model, archiveRoot, mediaResolver }));
   const printWindow = new BrowserWindow({ show: false, webPreferences: { contextIsolation: true, javascript: false, sandbox: true, webSecurity: true } });
   try {

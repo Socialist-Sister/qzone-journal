@@ -14,22 +14,20 @@ function useArchiveEntries({ archive, onReadPage }) {
   const entries = archive?.isDemo ? archive.entries : pagedEntries;
 
   useEffect(() => {
-    setPagedEntries(archive?.entries ?? []);
-    setPage(archive?.page ?? null);
+    const generation = ++pageGeneration.current;
+    appendInFlight.current = false;
     setPageError("");
     setSelectedId("");
-  }, [archive?.id, archive?.lastBackupAt]);
-
-  useEffect(() => {
-    if (!archive || archive.isDemo || !onReadPage) return undefined;
-    const generation = ++pageGeneration.current;
+    if (!archive || archive.isDemo || !onReadPage || (!query.trim() && filter === "all")) {
+      setPagedEntries(archive?.entries ?? []);
+      setPage(archive?.page ?? null);
+      setPageLoading(false);
+      return undefined;
+    }
     let cancelled = false;
-    appendInFlight.current = false;
     setPageLoading(true);
     setPage(null);
     const timer = window.setTimeout(async () => {
-      setPageLoading(true);
-      setPageError("");
       try {
         const result = await onReadPage({ cursor: "", limit: 100, query, type: filter });
         if (cancelled || generation !== pageGeneration.current) return;
@@ -37,7 +35,10 @@ function useArchiveEntries({ archive, onReadPage }) {
         setPage(result?.page ?? null);
         setSelectedId("");
       } catch (error) {
-        if (!cancelled) setPageError(readableError(error));
+        if (!cancelled) {
+          setPagedEntries([]);
+          setPageError(readableError(error));
+        }
       } finally {
         if (!cancelled) setPageLoading(false);
       }
@@ -47,7 +48,7 @@ function useArchiveEntries({ archive, onReadPage }) {
       pageGeneration.current += 1;
       window.clearTimeout(timer);
     };
-  }, [archive?.id, archive?.isDemo, archive?.lastBackupAt, filter, query]);
+  }, [archive, filter, query]);
 
   const loadMoreEntries = async () => {
     if (archive?.isDemo || !page?.hasMore || pageLoading || appendInFlight.current || !onReadPage) return;

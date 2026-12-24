@@ -63,6 +63,10 @@ async function run() {
   assert.equal(publicStatus.uin, "12345678");
   assert.equal(publicStatus.nickname, "林屿");
   assert.match(publicStatus.avatarUrl, /dst_uin=12345678/);
+  await runtimeSession.cookies.set({ url: "https://user.qzone.qq.com/", name: "p_uin", value: "o87654321", path: "/", secure: true });
+  assert.equal((await qzone.listQzoneAccounts()).accounts[0].uin, "12345678");
+  await assert.rejects(qzone.getQzoneRequestContext(), { code: "QZONE_ACCOUNT_MISMATCH" });
+  assert.equal((await runtimeSession.cookies.get({})).length, 0);
   await qzone.clearQzoneCookies();
   assert.equal((await runtimeSession.cookies.get({})).length, 0);
   const retained = await qzone.listQzoneAccounts();

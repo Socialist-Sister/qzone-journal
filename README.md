@@ -3,7 +3,7 @@
 一款本地优先的 QQ 空间个人动态备份桌面应用。它通过 QQ 官方登录页面建立本机会话，将可读取的个人空间内容整理为版本化本地档案，并可接入用户自己的 OpenAI 兼容模型生成回顾。
 
 > [!WARNING]
-> 当前为 `v0.7.0-alpha` 早期测试版。QQ 空间没有面向本项目的稳定公开导出 API，采集能力可能因 QQ 页面或接口变化而失效。首次使用前请阅读下方“当前边界”，不要把它作为唯一备份。
+> 当前版本为 `v0.8.0`，主要支持本人说说备份。QQ 空间没有面向本项目的稳定公开导出 API，采集能力可能因 QQ 页面或接口变化而失效。首次使用前请阅读下方“当前边界”，不要把它作为唯一备份。
 
 ## 已实现
 
@@ -30,19 +30,23 @@
 - 评论和点赞详情取决于 QQ 页面当时实际展开的内容，人员列表可能少于 QQ 显示的总数。
 - 原图导出可能生成很大的文件；对外分享前建议使用压缩副本并保持“匿名化好友”开启。
 - 本地档案是普通 JSON 和媒体文件，不进行额外加密。请将备份目录放在可信磁盘和受保护的系统账户中。
-- AI 功能会把相关档案文字和互动摘要发送到用户配置的模型服务，并可能产生费用。
+- AI 回顾和追问会把当前档案最近至多 300 条记录中的文字和互动摘要发送到用户配置的模型服务，可能产生费用。更改服务地址后，需要重新填写 API Key。
 - 当前只提供可信版本检查，没有自动安装或自动回滚；请从 GitHub Releases 手动下载并核对 SHA-256。
 - 本地构建没有商业代码签名证书；SmartScreen 信誉与真实 Windows 10、WPS 兼容性仍属于发布前人工门槛。
 
+## 从 v0.7.0-alpha 升级
+
+首次打开旧档案时会在本地重建搜索索引，原记录和媒体保留。查找评论无需重新扫码。点赞名单仍默认勾选，首次补充可能耗时较长。详见[更新说明](docs/releases/v0.8.0.md)和[导入性能记录](docs/import-performance.md)。
+
 ## 安装
 
-本次公开版本为 `v0.7.0-alpha`，下载见 [GitHub Release](https://github.com/Socialist-Sister/qzone-journal/releases/tag/v0.7.0-alpha)。发行资产包括：
+本次公开版本为 `v0.8.0`，下载见 [GitHub Release](https://github.com/Socialist-Sister/qzone-journal/releases/tag/v0.8.0)。发行资产包括：
 
-- `QZoneJournal-0.7.0-alpha-x64.exe`：Windows 当前用户安装版，不要求管理员权限。
-- `QZoneJournal-0.7.0-alpha-portable.zip`：解压后直接运行的免安装版。
+- `QZoneJournal-0.8.0-x64.exe`：Windows 当前用户安装版，不要求管理员权限。
+- `QZoneJournal-0.8.0-portable.zip`：解压后直接运行的免安装版。
 - `SHA256SUMS.txt`、`SBOM.cdx.json`、`THIRD_PARTY_LICENSES.json`：完整性校验、软件物料清单和生产依赖许可。
 
-当前 Alpha 安装包尚未进行商业代码签名，Windows 可能显示 SmartScreen 提示。请只从本仓库 Release 下载并核对 SHA-256。
+当前安装包尚未进行商业代码签名，Windows 可能显示 SmartScreen 提示。请只从本仓库 Release 下载并核对 SHA-256。
 
 ## 版本规则
 
@@ -50,7 +54,7 @@
 
 ## 本地开发
 
-需要 Node.js 20+ 和 pnpm 9：
+建议使用 Node.js 22 和 pnpm 9.15.0：
 
 ```bash
 pnpm install --frozen-lockfile
@@ -100,3 +104,5 @@ QQ 表情编号语义参考 [Koishi QFace](https://github.com/koishijs/QFace) �
 ## 代码结构
 
 页面与状态逻辑按功能位于 `src/features/`，Electron IPC 与服务分别位于 `desktop/ipc/` 和 `desktop/services/`。模块职责、数据边界及验证方式见 [架构说明](docs/architecture.md)。
+
+导入调度优化与离线对照方法见 [导入性能说明](docs/import-performance.md)。点赞记录默认开启，首次逐条补充大量名单仍可能耗时较长。

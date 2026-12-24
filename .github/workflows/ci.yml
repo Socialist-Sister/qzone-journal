@@ -19,14 +19,7 @@ jobs:
           version: 9.15.0
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm run build
-      - run: pnpm run test:archive
-      - run: pnpm run test:collector
-      - run: pnpm run test:session
-      - run: pnpm run test:desktop
-      - run: pnpm run test:ai-compat
-      - run: pnpm run test:sites
-      - run: pnpm run test:security
+      - run: pnpm run test:all

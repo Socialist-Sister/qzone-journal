@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.8.0] - 2026-12-24
+
+本次发布包括下方 0.7.1-alpha 的本地优化，上一公开版本为 0.7.0-alpha。
+
+- 逐条保存说说和点赞名单，减少重复读取与整份索引写入。[同机离线复测](docs/import-performance.md)保留了默认名单范围和串行频率。
+- 区分正文与名单的不完整状态。分页游标停滞、进程退出和取消时保留可读档案，重新扫码即可继续。
+- 评论、昵称和长正文纳入搜索，筛选导出使用相同的匹配规则。旧版索引由本机记录重建。
+- 统一账号和目录检查，修复账号切换残留及短文件误判。更改 AI 服务地址时须重新提供密钥。
+- HTML 和 PDF 的中间网页按条目写入。导出成功后再替换目标文件。
+- 免安装包使用 UTF-8 保存中文文件名，修复部分解压工具显示乱码的问题。
+
+### 0.7.1-alpha 本地开发记录（2026-09-28）
+
+### 导入效率
+
+- 相邻说说共享三路媒体任务，减少单图说说串行等待；保留混排原序、串行提交和取消恢复。
+- 页面处理及点赞响应时间计入安全间隔，避免完成耗时操作后重复等待。
+- 点赞名单仍默认完整补充；减少本地索引扫描和恢复点写入，每条取得的名单立即保存。
+- 补充白名单阶段耗时诊断和实际采集进程调度、取消、大文本样例验证。
+- 基准方法与边界见 [导入性能说明](docs/import-performance.md)。
+
 ## [0.7.0-alpha] - 2026-09-26
 
 本次公开版本汇总此前本地 0.7.0～0.7.4-alpha 的开发成果；这些中间版本未单独发布。
@@ -300,4 +321,4 @@
 [0.1.1-alpha]: https://github.com/Socialist-Sister/qzone-journal/releases/tag/v0.1.1-alpha
 [0.1.0-alpha]: https://github.com/Socialist-Sister/qzone-journal/releases/tag/v0.1.0-alpha
 
-[0.7.1-alpha]: https://github.com/Socialist-Sister/qzone-journal/releases/tag/v0.7.1-alpha
+[0.8.0]: https://github.com/Socialist-Sister/qzone-journal/releases/tag/v0.8.0

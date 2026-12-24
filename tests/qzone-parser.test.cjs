@@ -451,3 +451,62 @@ test("feeds3 mixed media keeps HTML order and excludes nested thumbnails", () =>
     assert.equal(media[2].sourceUrl, "https://qpic.cn/last.jpg");
   }
 });
+
+
+test("slow like responses satisfy spacing and expose the last page clock without skipping names", async () => {
+  let time = 1000, requests = 0;
+  const waits = [];
+  const result = await fetchLikeList({ uin: "12345678", tid: "slow-likes", gTk: 1 }, {
+    now: () => time,
+    fetch: async (url) => {
+      requests++;
+      time += 2000;
+      return { ok: true, status: 200, url, headers: new Headers(), text: async () => JSON.stringify({ code: 0,
+        data: { total_number: 2, has_more: requests === 1 ? 1 : 0, like_uin_info: [{ fuin: 90000 + requests, nick: `好友${requests}` }] } }) };
+    },
+    delay: async (ms) => { waits.push(ms); time += ms; },
+  });
+  assert.equal(requests, 2);
+  assert.equal(result.likes.length, 2);
+  assert.equal(result.lastRequestStartedAt, 3000);
+  assert.deepEqual(waits, []);
+});
+
+test("missing continuation and cyclic liker cursors stay resumable", async () => {
+  const { fetchLikeList } = require("../desktop/collector/qzone-adapter.cjs");
+  const { parseMoodListPage, parseLikeListPage, decodeHtmlEntities } = require("../desktop/collector/qzone-parser.cjs");
+  assert.equal(parseMoodListPage('{"code":0,"total":12,"msglist":[]}', "12345678").hasMore, true);
+  assert.equal(parseLikeListPage('{"code":0,"data":{"has_more":1}}').hasMore, true);
+  assert.equal(decodeHtmlEntities("&#9999999999; &#x1f600;"), "&#9999999999; 😀");
+  let requests = 0;
+  const list = await fetchLikeList({ uin: "12345678", tid: "loop" }, {
+    delay: async () => {},
+    fetch: async (url) => {
+      requests += 1;
+      return { url, ok: true, headers: new Headers(), text: async () => JSON.stringify({
+        code: 0, data: { has_more: 1, next_uin: requests % 2 ? "11" : "22",
+          items: [{ fuin: requests, nick: "昵称" + requests }] },
+      }) };
+    },
+  });
+  assert.equal(list.partial, true);
+  assert.equal(requests, 3);
+  assert.equal(list.likes.length, 3);
+});
+
+test("a rejected personal timeline checkpoint gets one first-page retry", async () => {
+  const { fetchMoodPage } = require("../desktop/collector/qzone-adapter.cjs");
+  const cursors = [];
+  const page = await fetchMoodPage({ adapter: "feeds3_personal", cursor: "offset=20", resetStaleCursor: true, uin: "12345678" }, {
+    delay: async () => {},
+    fetch: async (url) => {
+      const params = new URL(url).searchParams;
+      assert.equal(params.get("scope"), "1");
+      cursors.push(params.has("externparam"));
+      return { url, ok: true, headers: new Headers(), text: async () => params.has("externparam")
+        ? '{"code":-10001}' : '{"code":0,"data":{"main":{"hasMoreFeeds":false},"data":[]}}' };
+    },
+  });
+  assert.deepEqual(cursors, [true, true, false]);
+  assert.equal(page.resumeCursorReset, true);
+});

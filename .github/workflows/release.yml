@@ -59,7 +59,10 @@ jobs:
             "release/THIRD_PARTY_LICENSES.json"
           )
           foreach ($asset in $assets) { if (-not (Test-Path -LiteralPath $asset)) { throw "Missing release asset: $asset" } }
-          $arguments = @("release", "create", $tag, "--title", $tag, "--generate-notes")
+          $notes = "docs/releases/$tag.md"
+          $arguments = @("release", "create", $tag, "--verify-tag", "--title", $tag)
+          if (Test-Path -LiteralPath $notes) { $arguments += @("--notes-file", $notes) }
+          else { $arguments += "--generate-notes" }
           if ($version.EndsWith("-alpha")) { $arguments += "--prerelease" }
           $arguments += $assets
           & gh @arguments

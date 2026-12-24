@@ -1,8 +1,17 @@
 const { ipcMain } = require("electron");
 const { requestChatCompletion, parseReview } = require("../ai/client.cjs");
-const { normalizeBaseUrl, readAiConfig, normalizeModels, normalizeStoredConfig, publicAiConfig, decryptApiKey, resolveAiConfig, saveAiConfig, providerFromDraft } = require("../ai/config.cjs");
+const { readAiConfig, normalizeModels, normalizeStoredConfig, publicAiConfig, resolveCredentials, resolveAiConfig, saveAiConfig, providerFromDraft } = require("../ai/config.cjs");
 const { AI_SCOPE_PROMPT, compactArchive } = require("../ai/context.cjs");
 const { readLatestArchive } = require("../services/archives.cjs");
+
+const { withArchiveAccess } = require("../services/archive-access.cjs");
+
+async function reviewSource(archive) {
+  if (archive?.isDemo) return compactArchive(archive);
+  const current = await withArchiveAccess(() => readLatestArchive(undefined, { limit: 300 }), { readOnly: true });
+  if (!archive?.id || current?.id !== archive.id) throw new Error("当前档案已切换，请重新打开 AI 回顾");
+  return compactArchive(current);
+}
 
 function registerAiIpc() {
   ipcMain.handle("desktop:ai:get-config", async () => publicAiConfig(await readAiConfig()));
@@ -35,16 +44,15 @@ function registerAiIpc() {
   ipcMain.handle("desktop:ai:detect-models", async (_event, { providerId, draft = {} } = {}) => {
     const stored = normalizeStoredConfig(await readAiConfig());
     const provider = stored.providers.find((item) => item.id === providerId);
-    const apiKey = String(draft.apiKey || "").trim() || decryptApiKey(provider);
-    const baseUrl = normalizeBaseUrl(draft.baseUrl || provider?.baseUrl);
-    if (!apiKey) throw new Error("请先填写 API Key");
+    const { baseUrl, apiKey } = resolveCredentials(provider, draft);
     const response = await fetch(`${baseUrl}/models`, {
+      redirect: "error",
       headers: { authorization: `Bearer ${apiKey}` },
       signal: AbortSignal.timeout(30000),
     });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(String(payload?.error?.message || payload?.message || `模型列表读取失败（HTTP ${response.status}）`));
-    const models = normalizeModels(payload?.data?.map((item) => item?.id)).sort((a, b) => a.localeCompare(b));
+    const models = normalizeModels(Array.isArray(payload?.data) ? payload.data.map((item) => item?.id) : []).sort((a, b) => a.localeCompare(b));
     if (!models.length) throw new Error("服务没有返回可选择的模型名称");
     return { models };
   });
@@ -60,8 +68,7 @@ function registerAiIpc() {
 
   ipcMain.handle("desktop:ai:generate-review", async (_event, { archive, selection } = {}) => {
     const config = await resolveAiConfig(selection);
-    const sourceArchive = archive?.isDemo ? archive : await readLatestArchive(undefined, { limit: 300 });
-    const archivePayload = compactArchive(sourceArchive);
+    const archivePayload = await reviewSource(archive);
     if (!archivePayload.entries.length) throw new Error("当前档案没有可供总结的内容");
     const content = await requestChatCompletion(config, [
       { role: "system", content: `${AI_SCOPE_PROMPT}\n你正在生成一篇结构化年度回顾。必须只返回一个 JSON 对象，不要使用 Markdown；即使接口未启用 JSON 模式，也必须遵守。` },
@@ -75,8 +82,7 @@ function registerAiIpc() {
 
   ipcMain.handle("desktop:ai:ask-archive", async (_event, { archive, question, context = [], selection } = {}) => {
     const config = await resolveAiConfig(selection);
-    const sourceArchive = archive?.isDemo ? archive : await readLatestArchive(undefined, { limit: 300 });
-    const archivePayload = compactArchive(sourceArchive);
+    const archivePayload = await reviewSource(archive);
     const cleanQuestion = String(question || "").trim().slice(0, 1200);
     if (!cleanQuestion) throw new Error("请输入要向档案询问的问题");
     const recentContext = Array.isArray(context) ? context.slice(-4).map((item) => ({

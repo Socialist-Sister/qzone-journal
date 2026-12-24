@@ -1,3 +1,4 @@
+const { atomicWriteJson } = require("../storage.cjs");
 const { app, safeStorage } = require("electron");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -14,6 +15,7 @@ function normalizeBaseUrl(value) {
   if (parsed.protocol === "http:" && !localHosts.has(parsed.hostname.toLowerCase())) {
     throw new Error("远程模型服务必须使用 HTTPS；HTTP 仅允许本机地址");
   }
+  if (parsed.username || parsed.password) throw new Error("服务地址不能包含用户名或密码");
   if (parsed.search || parsed.hash) throw new Error("服务地址不能包含查询参数或锚点");
   if (parsed.pathname.replace(/\/$/, "").endsWith("/chat/completions")) throw new Error("服务地址不要包含 /chat/completions");
   return parsed.toString().replace(/\/$/, "");
@@ -89,43 +91,46 @@ function decryptApiKey(config) {
   return safeStorage.decryptString(Buffer.from(config.encryptedKey, "base64"));
 }
 
+function resolveCredentials(provider, draft = {}) {
+  const baseUrl = normalizeBaseUrl(draft.baseUrl ?? provider?.baseUrl);
+  const suppliedKey = String(draft.apiKey || "").trim();
+  if (!suppliedKey && provider?.encryptedKey && baseUrl !== normalizeBaseUrl(provider.baseUrl)) {
+    throw new Error("服务地址已更改，请重新填写该地址的 API Key");
+  }
+  const apiKey = suppliedKey || decryptApiKey(provider);
+  if (!apiKey) throw new Error("请填写 API Key");
+  return { baseUrl, apiKey };
+}
+
 async function resolveAiConfig(selection = {}, draft = {}) {
   const stored = normalizeStoredConfig(await readAiConfig());
   const provider = stored.providers.find((item) => item.id === (selection.providerId || draft.id));
   if (!provider && !draft.baseUrl) throw new Error("没有找到所选模型服务，请返回设置重新选择");
-  const apiKey = String(draft.apiKey || "").trim() || decryptApiKey(provider);
-  const baseUrl = normalizeBaseUrl(draft.baseUrl || provider?.baseUrl);
+  const { baseUrl, apiKey } = resolveCredentials(provider, draft);
   const model = String(selection.model || draft.model || provider?.models?.[0] || "").trim();
-  if (!apiKey) throw new Error("请填写 API Key");
   if (!model) throw new Error("请填写模型名称");
   if (provider && !draft.baseUrl && !provider.models.includes(model)) throw new Error("所选模型不在该服务的已保存列表中");
   return { apiKey, baseUrl, model, providerId: provider?.id || draft.id || "draft", providerName: provider?.name || draft.name || "模型服务" };
 }
 
-async function saveAiConfig(config) {
-  const target = aiConfigPath();
-  const temporary = `${target}.${randomUUID()}.tmp`;
-  await fs.mkdir(path.dirname(target), { recursive: true });
-  await fs.writeFile(temporary, `${JSON.stringify(config, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-  await fs.rename(temporary, target);
+function saveAiConfig(config) {
+  return atomicWriteJson(aiConfigPath(), config);
 }
 
 function providerFromDraft(draft, existing) {
   if (!safeStorage.isEncryptionAvailable()) throw new Error("当前系统不支持安全保存 API Key");
-  const apiKey = String(draft?.apiKey || "").trim() || decryptApiKey(existing);
+  const { apiKey, baseUrl } = resolveCredentials(existing, draft);
   const name = String(draft?.name || "").trim().slice(0, 60);
-  const baseUrl = normalizeBaseUrl(draft?.baseUrl);
   const models = normalizeModels(draft?.models);
   if (!name) throw new Error("请填写服务名称");
-  if (!apiKey) throw new Error("请填写 API Key");
   return {
     id: existing?.id || randomUUID(),
     name,
     baseUrl,
     models,
     encryptedKey: safeStorage.encryptString(apiKey).toString("base64"),
-    keyTail: apiKey.slice(-4),
+    keyTail: apiKey.length > 8 ? apiKey.slice(-4) : "",
   };
 }
 
-module.exports = { aiConfigPath, normalizeBaseUrl, readAiConfig, normalizeModels, normalizeStoredConfig, publicAiConfig, decryptApiKey, resolveAiConfig, saveAiConfig, providerFromDraft };
+module.exports = { aiConfigPath, normalizeBaseUrl, readAiConfig, normalizeModels, normalizeStoredConfig, publicAiConfig, resolveCredentials, resolveAiConfig, saveAiConfig, providerFromDraft };

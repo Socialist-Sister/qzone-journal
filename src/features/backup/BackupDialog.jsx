@@ -48,7 +48,7 @@ function BackupDialog({ onClose, onComplete, onAccountChange }) {
                 const Icon = item.icon;
                 const checked = selected.includes(item.id);
                 return (
-                  <button className={`backup-option ${checked ? "selected" : ""}`} type="button" key={item.id} onClick={() => toggle(item.id)}>
+                  <button className={`backup-option ${checked ? "selected" : ""}`} type="button" aria-pressed={checked} key={item.id} onClick={() => toggle(item.id)}>
                     <span className="option-icon"><Icon size={22} /></span>
                     <span><strong>{item.label}</strong><small>{item.description}</small></span>
                     <span className="check-box">{checked && <Check size={15} weight="bold" />}</span>
@@ -71,6 +71,7 @@ function BackupDialog({ onClose, onComplete, onAccountChange }) {
             <p>{nativeCollectorAvailable ? progressMessage : progress < 45 ? "正在读取说说与日志…" : progress < 78 ? "正在整理相册与互动…" : "正在生成本地索引…"}</p>
             <div className="progress-track"><span style={{ width: `${progress}%` }} /></div>
             <small>可以稍后继续，已完成的内容不会重复处理</small>
+            {flowError && <p className="dialog-error" role="alert">{flowError}</p>}
             {nativeCollectorAvailable && <button className="dialog-cancel" type="button" disabled={cancelling || !activeJobIdRef.current} onClick={cancelCollection}>{cancelling ? "正在停止…" : "取消本次任务"}</button>}
           </div>
         )}
@@ -78,11 +79,11 @@ function BackupDialog({ onClose, onComplete, onAccountChange }) {
         {step === "success" && (
           <div className="center-state success-state">
             <CheckCircle size={54} weight="fill" />
-            <p className="dialog-kicker">{collectionResult ? "本地备份完成" : "第一次备份完成"}</p>
+            <p className="dialog-kicker">{collectionResult?.truncated ? "已保存部分内容" : collectionResult ? "本地备份完成" : "第一次备份完成"}</p>
             <h2 id="dialog-title">{collectionResult ? `${collectionResult.counts?.entries || 0} 条内容已归档` : `${demoTotal} 条记忆已安全回家`}</h2>
             {collectionResult
-              ? <>{collectionResult.truncated && <p className="dialog-warning"><WarningCircle size={17} weight="fill" />{collectionResult.partialReason === "likes" ? "说说正文已经保存；QQ 暂未继续返回点赞名单，稍后再次备份会从已保存状态继续补充。" : "QQ 本次只返回了部分时间线，当前可读取内容已经保存；稍后再次备份仍会继续尝试更早内容。"}</p>}{collectionResult.adapterHealth?.status === "degraded" && <p className="dialog-warning"><WarningCircle size={17} weight="fill" />{collectionResult.adapterHealth.message}</p>}<p>本次新增 {collectionResult.changes?.added || 0} 条、更新 {collectionResult.changes?.updated || 0} 条、跳过 {collectionResult.changes?.skipped || 0} 条未变化内容；共保存 {collectionResult.counts?.media || 0} 张图片（{formatFileSize(collectionResult.counts?.mediaBytes)}）。QQ 报告 {collectionResult.counts?.comments || 0} 条评论、{collectionResult.counts?.likes || 0} 次点赞，其中已展开保存 {collectionResult.counts?.visibleComments || 0} 条评论和 {collectionResult.counts?.visibleLikes || 0} 位点赞者。QQ 临时会话已自动清除。</p><code className="archive-path">{collectionResult.archivePath}</code>{flowError && <p className="dialog-error" role="alert"><WarningCircle size={17} weight="fill" />{flowError}</p>}</>
-              : <p>当前是演示数据。正式采集接入后，档案会保存在你选择的本地目录。</p>}
+              ? <>{collectionResult.truncated && <p className="dialog-warning"><WarningCircle size={17} weight="fill" />{collectionResult.partialReason === "likes" ? "说说正文已经保存；QQ 暂未继续返回点赞名单，稍后再次备份会从已保存状态继续补充。" : "QQ 本次只返回了部分时间线，当前可读取内容已经保存；稍后再次备份仍会继续尝试更早内容。"}</p>}{collectionResult.adapterHealth?.status === "degraded" && <p className="dialog-warning"><WarningCircle size={17} weight="fill" />{collectionResult.adapterHealth.message}</p>}<p>本次新增 {collectionResult.changes?.added || 0} 条、更新 {collectionResult.changes?.updated || 0} 条、跳过 {collectionResult.changes?.skipped || 0} 条未变化内容；共保存 {collectionResult.counts?.media || 0} 项图片或视频（{formatFileSize(collectionResult.counts?.mediaBytes)}）。QQ 报告 {collectionResult.counts?.comments || 0} 条评论、{collectionResult.counts?.likes || 0} 次点赞，其中已展开保存 {collectionResult.counts?.visibleComments || 0} 条评论和 {collectionResult.counts?.visibleLikes || 0} 位点赞者。QQ 临时会话已自动清除。</p><code className="archive-path">{collectionResult.archivePath}</code>{flowError && <p className="dialog-error" role="alert"><WarningCircle size={17} weight="fill" />{flowError}</p>}</>
+              : <p>当前是虚构的演示档案，未读取真实 QQ 账号。</p>}
             <button className="dialog-primary" type="button" disabled={openingArchive} onClick={collectionResult ? openCollectedArchive : onComplete}>{openingArchive ? <><LoadingSpinner />正在读取档案…</> : <>{collectionResult ? "打开我的档案" : "查看我的档案"}<ArrowRight size={20} /></>}</button>
           </div>
         )}

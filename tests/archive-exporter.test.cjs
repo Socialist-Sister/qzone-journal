@@ -7,6 +7,7 @@ const {
   buildExportModel,
   renderDocxExport,
   renderHtmlExport,
+  writeHtmlExport,
   sanitizeExportOptions,
 } = require("../desktop/archive/exporter.cjs");
 const { QZONE_EMOTION_NAMES, qzoneEmotionLabel } = require("../desktop/archive/qzone-emotion-names.cjs");
@@ -180,4 +181,20 @@ test("date exports compare actual instants and filtered exports include comment 
   assert.equal(dateModel.counts.entries, 1);
   const searchModel = buildExportModel({ entries, options: { scope: "filtered", query: "独特评论关键词" } });
   assert.equal(searchModel.counts.entries, 1);
+});
+
+test("incremental HTML has the final media count and preserves existing output on failure", async (context) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "qzone-html-output-"));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const target = path.join(root, "archive.html");
+  const model = buildExportModel({ entries: fixtureEntries(), options: { media: "original" } });
+  const mediaResolver = async (_root, media) => media.contentType === "image/png" ? { data: ONE_PIXEL_PNG, mime: "image/png" } : null;
+  await writeHtmlExport(target, { model, mediaResolver });
+  const html = await fs.readFile(target, "utf8");
+  assert.equal(html, await renderHtmlExport({ model, mediaResolver }));
+  assert.match(html, /1 张图片或视频封面/);
+  assert.equal((html.match(/<article/g) || []).length, 2);
+  await assert.rejects(writeHtmlExport(target, { model, mediaResolver, onMediaProgress() { throw new Error("disk full"); } }), /disk full/);
+  assert.equal(await fs.readFile(target, "utf8"), html);
+  assert.deepEqual(await fs.readdir(root), ["archive.html"]);
 });

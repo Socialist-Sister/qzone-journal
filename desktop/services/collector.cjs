@@ -7,7 +7,7 @@ const { sanitizeCollectionOptions } = require("../archive/schema.cjs");
 const { ArchiveStore } = require("../archive/store.cjs");
 const { clearQzoneCookies, getQzoneRequestContext, getQzoneSession, updateQzoneAccountProfile } = require("../qzone-session.cjs");
 const { publicCollectorEvent } = require("../contracts/collector-events.cjs");
-const { defaultArchiveRoot, rememberLatestArchive, readArchiveIdentity } = require("./archives.cjs");
+const { assertArchiveRoot, defaultArchiveRoot, rememberLatestArchive, readOwnedManifest, readArchiveIdentity } = require("./archives.cjs");
 
 const collectorJobs = new Map();
 let collectorStarting = false;
@@ -15,7 +15,10 @@ async function startCollectorJob(sender, input) {
   if (collectorStarting || collectorJobs.size) throw new Error("已有采集任务正在运行");
   collectorStarting = true;
   try { return await launchCollectorJob(sender, input); }
-  finally { collectorStarting = false; }
+  catch (error) {
+    await clearQzoneCookies().catch(() => undefined);
+    throw error;
+  } finally { collectorStarting = false; }
 }
 
 async function launchCollectorJob(sender, input) {
@@ -24,66 +27,26 @@ async function launchCollectorJob(sender, input) {
   const jobId = randomUUID();
   const archiveRoot = await defaultArchiveRoot(sessionStatus.uin);
   await fs.mkdir(archiveRoot, { recursive: true });
+  await assertArchiveRoot(archiveRoot);
+  await readOwnedManifest(archiveRoot, sessionStatus.uin);
   await assertMinimumFreeSpace(archiveRoot);
   const child = utilityProcess.fork(path.join(__dirname, "..", "collector", "worker.cjs"), [], {
-    session: getQzoneSession(),
+    session: getQzoneSession(sessionStatus.accountId),
     stdio: "ignore",
     serviceName: "QZone Archive Collector",
   });
-  const jobState = { child, sender, terminal: false, archiveRoot };
-  collectorJobs.set(jobId, jobState);
-
-  let finishPromise = null;
-  const finish = () => {
-    if (finishPromise) return finishPromise;
-    jobState.terminal = true;
-    child.kill();
-    finishPromise = clearQzoneCookies(sessionStatus.accountId).catch(() => undefined)
-      .finally(() => collectorJobs.delete(jobId));
-    return finishPromise;
-  };
-
-  child.on("message", (message) => {
-    void (async () => {
-      const event = publicCollectorEvent(message);
-      if (["error", "cancelled"].includes(event.type)) {
-        // Trust the archive on disk over possibly stale worker counters. This
-        // also recovers archives written by older builds before indexing.
-        event.counts = await new ArchiveStore(archiveRoot).summarize();
-      }
-      const terminalWithArchive = event.type === "complete"
-        || (["error", "cancelled"].includes(event.type) && Number(event.counts?.entries || 0) > 0);
-      if (terminalWithArchive) {
-        // Use the main-process-selected path; never trust a path sent by the worker.
-        event.archivePath = archiveRoot;
-        const archiveIdentity = await readArchiveIdentity(archiveRoot);
-        const profile = await updateQzoneAccountProfile(sessionStatus.accountId, {
-          uin: sessionStatus.uin || archiveIdentity.uin,
-          nickname: sessionStatus.nickname || archiveIdentity.nickname,
-        });
-        await rememberLatestArchive(archiveRoot, profile, sessionStatus.accountId);
-      }
-      if (["complete", "error", "cancelled"].includes(event.type)) await finish();
-      if (!sender.isDestroyed()) sender.send("desktop:qzone:collector-event", event);
-    })().catch(() => {
-      if (!sender.isDestroyed()) sender.send("desktop:qzone:collector-event", { type: "error", jobId, progress: 0, phase: "archive_index", message: "采集完成，但无法保存本地档案索引" });
-      void finish();
+  const state = trackCollectorJob({ jobId, child, sender, archiveRoot, sessionStatus });
+  try {
+    child.postMessage({
+      type: "start",
+      job: { jobId, ownerUin: sessionStatus.uin, gTk: sessionStatus.gTk, archiveRoot, options },
     });
-  });
-  child.on("error", () => {
-    void finish();
-    if (!sender.isDestroyed()) sender.send("desktop:qzone:collector-event", { type: "error", jobId, progress: 0, phase: "process_error", message: "独立采集进程发生错误" });
-  });
-  child.on("exit", (code) => {
-    if (!jobState.terminal && !sender.isDestroyed()) {
-      sender.send("desktop:qzone:collector-event", { type: "error", jobId, progress: 0, phase: "process_exit", message: `采集进程意外退出（代码 ${code}）` });
-    }
-    void finish();
-  });
-  child.postMessage({
-    type: "start",
-    job: { jobId, ownerUin: sessionStatus.uin, gTk: sessionStatus.gTk, archiveRoot, options },
-  });
+  } catch (error) {
+    state.terminal = true;
+    collectorJobs.delete(jobId);
+    child.kill();
+    throw error;
+  }
   return {
     jobId,
     archivePath: archiveRoot,
@@ -92,6 +55,60 @@ async function launchCollectorJob(sender, input) {
     avatarUrl: sessionStatus.avatarUrl,
     accountLabel: sessionStatus.accountLabel,
   };
+}
+
+function trackCollectorJob({ jobId, child, sender, archiveRoot, sessionStatus }) {
+  const state = { child, terminal: false };
+  collectorJobs.set(jobId, state);
+  const notify = (event) => {
+    if (!sender.isDestroyed()) sender.send("desktop:qzone:collector-event", event);
+  };
+  const failure = (phase, message) => ({ type: "error", jobId, progress: 0, phase, message });
+
+  // A final message can race both error and exit. Claim it synchronously and
+  // keep the account locked until registration and session cleanup finish.
+  async function finish(event) {
+    if (state.terminal) return;
+    state.terminal = true;
+    try {
+      if (event.phase !== "process_exit") child.kill();
+      const manifest = await readOwnedManifest(archiveRoot, sessionStatus.uin);
+      if (event.type !== "complete") {
+        event.counts = { entries: 0 };
+        if (manifest) {
+          const store = new ArchiveStore(archiveRoot);
+          await store.recoverInterruptedParserMigration();
+          event.counts = await store.summarize();
+        }
+      }
+      if (event.type === "complete" || event.counts.entries > 0) {
+        if (!manifest) throw new Error("档案清单不存在");
+        const identity = await readArchiveIdentity(archiveRoot, sessionStatus.nickname ? [] : undefined, manifest);
+        event.archivePath = archiveRoot;
+        const profile = await updateQzoneAccountProfile(sessionStatus.accountId, {
+          uin: sessionStatus.uin,
+          nickname: sessionStatus.nickname || identity.nickname,
+        });
+        await rememberLatestArchive(archiveRoot, profile, sessionStatus.accountId);
+      }
+    } catch {
+      event = failure("archive_index", "无法登记本地档案，请检查备份目录和档案完整性");
+    } finally {
+      await clearQzoneCookies(sessionStatus.accountId).catch(() => undefined);
+      collectorJobs.delete(jobId);
+    }
+    notify(event);
+  }
+
+  child.on("message", (message) => {
+    if (state.terminal || message?.jobId !== jobId) return;
+    const event = publicCollectorEvent(message);
+    if (event.type === "progress") notify(event);
+    else void finish(event);
+  });
+  child.on("error", () => void finish(failure("process_error", "独立采集进程发生错误")));
+  child.on("exit", (code) => void finish(failure("process_exit", "采集进程意外退出（代码 " + code + "）")));
+  return state;
 }
 
 function isCollecting() {
@@ -106,8 +123,12 @@ function cancelCollection(jobId) {
 }
 
 function stopCollectors() {
-  for (const job of collectorJobs.values()) job.child.kill();
+  for (const job of collectorJobs.values()) {
+    if (job.terminal) continue;
+    job.terminal = true;
+    job.child.kill();
+  }
   collectorJobs.clear();
 }
 
-module.exports = { startCollectorJob, launchCollectorJob, isCollecting, cancelCollection, stopCollectors };
+module.exports = { startCollectorJob, trackCollectorJob, isCollecting, cancelCollection, stopCollectors };

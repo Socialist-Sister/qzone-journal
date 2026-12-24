@@ -25,12 +25,6 @@ function ReviewView({ archive, aiConfig, onStart, onImportDemo, onOpenAiSettings
   }, [aiConfig, modelOptions, selectedModelKey]);
 
   useEffect(() => {
-    setReview(null);
-    setArchiveConversation([]);
-    setGenerationError("");
-  }, [archive]);
-
-  useEffect(() => {
     if (!generating) {
       setGenerationPhase(0);
       return undefined;
@@ -80,6 +74,8 @@ function ReviewView({ archive, aiConfig, onStart, onImportDemo, onOpenAiSettings
   }
 
   const stats = getDemoStats(archive);
+  const source = archive.isDemo ? archive : { id: archive.id };
+  const scope = !archive.isDemo && stats.total > 300 ? "最近 300 条" : stats.total + " 条";
   const selection = selectedModel ? { providerId: selectedModel.providerId, model: selectedModel.model } : null;
   const generationMessages = [
     "正在整理档案内容与互动摘要…",
@@ -98,7 +94,7 @@ function ReviewView({ archive, aiConfig, onStart, onImportDemo, onOpenAiSettings
     setGenerating(true);
     setGenerationError("");
     try {
-      const result = await window.desktop.ai.generateReview({ archive, selection });
+      const result = await window.desktop.ai.generateReview({ archive: source, selection });
       setReview({ ...result.review, model: result.model, providerName: result.providerName, sourceCount: result.sourceCount });
       setArchiveConversation([]);
     } catch (error) {
@@ -111,7 +107,7 @@ function ReviewView({ archive, aiConfig, onStart, onImportDemo, onOpenAiSettings
   const askArchive = async (event) => {
     event.preventDefault();
     const cleanQuestion = question.trim();
-    if (!cleanQuestion || asking) return;
+    if (!cleanQuestion || asking || generating) return;
     if (!window.desktop?.ai?.askArchive) {
       setQuestionError("请在桌面版中向档案提问。");
       return;
@@ -123,7 +119,7 @@ function ReviewView({ archive, aiConfig, onStart, onImportDemo, onOpenAiSettings
         { role: "user", content: item.question },
         { role: "assistant", content: item.answer },
       ]));
-      const result = await window.desktop.ai.askArchive({ archive, question: cleanQuestion, context, selection });
+      const result = await window.desktop.ai.askArchive({ archive: source, question: cleanQuestion, context, selection });
       setArchiveConversation((current) => [...current.slice(-3), { question: cleanQuestion, answer: result.answer }]);
       setQuestion("");
     } catch (error) {
@@ -145,7 +141,7 @@ function ReviewView({ archive, aiConfig, onStart, onImportDemo, onOpenAiSettings
           <ModelPicker options={modelOptions} value={selectedModel?.key || ""} onChange={setSelectedModelKey} disabled={generating || asking} />
           {review && (
             <div className="review-regenerate-control">
-              <button className="review-regenerate-action" type="button" onClick={generateReview} disabled={generating}>
+              <button className="review-regenerate-action" type="button" onClick={generateReview} disabled={generating || asking}>
                 {generating ? <><LoadingSpinner size={15} />重新生成中…</> : <><ArrowsClockwise size={15} />重新生成</>}
               </button>
             </div>
@@ -166,9 +162,9 @@ function ReviewView({ archive, aiConfig, onStart, onImportDemo, onOpenAiSettings
         <article className="ai-ready-card">
           <div className="ai-ready-copy">
             <span><Sparkle size={22} weight="fill" /></span>
-            <div><h2>从 {stats.total} 条内容生成一篇回顾</h2><p>模型只会收到用于本次分析的档案文字与互动摘要，不会收到本地文件路径。</p></div>
+            <div><h2>从{scope}内容生成一篇回顾</h2><p>模型只会收到用于本次分析的档案文字与互动摘要，不会收到本地文件路径。</p></div>
           </div>
-          <button className="compact-action" type="button" onClick={generateReview} disabled={generating}>
+          <button className="compact-action" type="button" onClick={generateReview} disabled={generating || asking}>
             {generating ? <><LoadingSpinner />正在生成…</> : "生成 AI 回顾"}
           </button>
           <small><WarningCircle size={14} />将把当前档案内容发送给你配置的模型服务商，并可能产生调用费用。</small>
@@ -217,12 +213,12 @@ function ReviewView({ archive, aiConfig, onStart, onImportDemo, onOpenAiSettings
             )}
             <form className="archive-question-form" onSubmit={askArchive}>
               <textarea value={question} onChange={(event) => setQuestion(event.target.value)} placeholder="例如：我在哪些动态里提到过搬家？" rows={2} maxLength={1200} />
-              <button type="submit" aria-label="向档案提问" disabled={asking || !question.trim()}>
+              <button type="submit" aria-label="向档案提问" disabled={asking || generating || !question.trim()}>
                 {asking ? <LoadingSpinner size={18} /> : <PaperPlaneTilt size={18} weight="fill" />}
               </button>
             </form>
             {questionError && <p className="ai-inline-error" role="alert">{questionError}</p>}
-            <small>每次提问都会调用模型并可能产生费用；这里只保留最近 4 次问答。</small>
+            <small>提问会将{scope}档案的文字摘要和近期问答发送给所选服务商，可能产生费用。这里只保留最近 4 次问答。</small>
           </section>
 
           <div className="review-footnote"><Info size={16} />由 {review.providerName} · {review.model} 分析 {review.sourceCount} 条内容；结果可能存在遗漏或误判。</div>

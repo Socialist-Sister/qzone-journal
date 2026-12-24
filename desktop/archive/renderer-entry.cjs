@@ -2,6 +2,10 @@ const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { normalizeQzoneMentions } = require("../collector/qzone-parser.cjs");
 
+const dateFormatter = new Intl.DateTimeFormat("zh-CN", {
+  year: "numeric", month: "long", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false,
+});
+
 function toRendererArchiveEntry(entry, archiveRoot) {
   const date = entry.createdAt || "";
   const dateValue = date ? new Date(date) : null;
@@ -30,7 +34,7 @@ function toRendererArchiveEntry(entry, archiveRoot) {
   });
   const images = media.filter((item) => item.kind === "image").map((item) => item.src);
   const videos = media.filter((item) => item.kind === "video");
-  const visibleLikes = (Array.isArray(entry.likes) ? entry.likes : []).map((like) => String(like?.name || like?.nickname || "QQ 用户"));
+  const visibleLikes = (Array.isArray(entry.likes) ? entry.likes : []).map((like) => normalizeQzoneMentions(like?.name || like?.nickname || "QQ 用户"));
   const visibleComments = (Array.isArray(entry.comments) ? entry.comments : []).map((comment) => ({
     authorName: normalizeQzoneMentions(comment?.authorName || comment?.author || comment?.name || "QQ 用户"),
     text: normalizeQzoneMentions(comment?.text || comment?.content),
@@ -40,20 +44,20 @@ function toRendererArchiveEntry(entry, archiveRoot) {
     type: ["post", "journal", "album"].includes(entry.type) ? entry.type : "post",
     date,
     displayDate: dateValue && !Number.isNaN(dateValue.valueOf())
-      ? new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "long", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }).format(dateValue)
+      ? dateFormatter.format(dateValue)
       : "时间未知",
-    title: entry.title || null,
+    title: normalizeQzoneMentions(entry.title) || null,
     text: normalizeQzoneMentions(entry.text),
     links: (Array.isArray(entry.links) ? entry.links : []).flatMap((link) => {
       try {
         const url = new URL(String(link?.url || ""));
         if (url.protocol !== "https:") return [];
-        return [{ url: url.toString(), label: String(link?.label || url.hostname).slice(0, 200) }];
+        return [{ url: url.toString(), label: normalizeQzoneMentions(link?.label || url.hostname).slice(0, 200) }];
       } catch {
         return [];
       }
     }),
-    location: entry.location || null,
+    location: normalizeQzoneMentions(entry.location) || null,
     images,
     videos,
     media,

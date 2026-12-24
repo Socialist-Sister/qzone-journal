@@ -10,7 +10,7 @@ require("../desktop/main.cjs");
 
 app.whenReady().then(async () => {
   const { setBackupDirectory } = require("../desktop/services/preferences.cjs");
-  const { defaultArchiveRoot, rememberLatestArchive, assertArchiveRoot } = require("../desktop/services/archives.cjs");
+  const { defaultArchiveRoot, rememberLatestArchive, assertArchiveRoot, assertDeletableArchiveRoot } = require("../desktop/services/archives.cjs");
   const { getActiveQzoneAccountId } = require("../desktop/qzone-session.cjs");
   const { ArchiveStore } = require("../desktop/archive/store.cjs");
   const directory = path.join(temp, "backups");
@@ -22,6 +22,13 @@ app.whenReady().then(async () => {
   for (let index = 0; index < 3; index++) await store.writeEntry({ sourceId: `post-${index}`, type: "post",
     createdAt: `2025-10-0${index + 1}T00:00:00.000Z`, text: `服务回归 ${index}`, media: [], comments: [], likes: [] });
   await rememberLatestArchive(root, { uin: "12345678", nickname: "本地测试" }, await getActiveQzoneAccountId());
+  await assert.rejects(() => assertDeletableArchiveRoot(root, "87654321"), /其他账号/);
+  await assert.rejects(() => assertDeletableArchiveRoot(directory), /根目录/);
+  const outside = path.join(temp, "elsewhere");
+  await fs.mkdir(outside);
+  const linked = path.join(directory, "linked");
+  await fs.symlink(outside, linked, "junction");
+  await assert.rejects(() => assertArchiveRoot(linked), /授权/);
   await assert.rejects(() => assertArchiveRoot(path.join(temp, "outside")), /授权/);
   const window = new BrowserWindow({ show: false, webPreferences: { preload: path.join(__dirname, "..", "desktop", "preload.cjs"), contextIsolation: true, sandbox: true, nodeIntegration: false } });
   await window.loadURL("data:text/html,<title>Local service integration</title>");
@@ -39,6 +46,36 @@ app.whenReady().then(async () => {
   assert.equal(result.filtered.entries.length, 1);
   assert.equal(result.filtered.entries[0].text, "服务回归 0");
   assert.ok(result.accounts.accounts.length);
+  const { trackCollectorJob, isCollecting } = require("../desktop/services/collector.cjs");
+  const { withArchiveAccess } = require("../desktop/services/archive-access.cjs");
+  const { EventEmitter } = require("node:events");
+  const { readOwnedManifest } = require("../desktop/services/archives.cjs");
+  await assert.rejects(() => readOwnedManifest(root, "87654321"), /不匹配/);
+  await withArchiveAccess(async () => {
+    await assert.rejects(() => withArchiveAccess(() => null), /使用中/);
+  }, { readOnly: true });
+  const sessionStatus = { accountId: await getActiveQzoneAccountId(), uin: "12345678", nickname: "本地测试" };
+  for (const phase of ["process_exit", "process_error", "collection_failed"]) {
+    const child = new EventEmitter();
+    child.kill = () => child.emit("exit", 0);
+    const events = [];
+    let onTerminal;
+    const done = new Promise((resolve) => { onTerminal = resolve; });
+    const sender = { isDestroyed: () => false, send: (_channel, event) => { events.push(event); onTerminal(); } };
+    trackCollectorJob({ jobId: phase, child, sender, archiveRoot: root, sessionStatus });
+    await assert.rejects(() => withArchiveAccess(() => null, { readOnly: true }), /备份进行中/);
+    if (phase === "process_error") child.emit("error", new Error("simulated"));
+    if (phase === "collection_failed") child.emit("message", { jobId: phase, type: "cancelled", phase, counts: { entries: 0 }, archivePath: outside });
+    child.emit("exit", 1);
+    assert.equal(isCollecting(), true);
+    await done;
+    assert.equal(isCollecting(), false);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].phase, phase);
+    assert.equal(events[0].archivePath, root);
+    assert.equal(events[0].counts.entries, 3);
+  }
+  console.log("Collector exit and cancellation: single terminal event, partial archive and account lock passed");
   console.log("Main services IPC: approved directory, account archive, pagination and search passed");
   for (const window of BrowserWindow.getAllWindows()) window.destroy();
   app.quit();

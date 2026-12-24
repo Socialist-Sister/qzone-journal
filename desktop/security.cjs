@@ -13,7 +13,7 @@ function parseUrl(value) {
 
 function isPathInside(candidate, root) {
   const relative = path.relative(path.resolve(root), path.resolve(candidate));
-  return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== "..");
+  return !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`);
 }
 
 function isTrustedAppUrl(targetUrl, { packaged, devServerUrl, clientRoot }) {

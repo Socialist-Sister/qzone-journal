@@ -25,6 +25,7 @@ function ArchiveView({ archive, onStart, onImportDemo, onReadPage }) {
   useLayoutEffect(() => {
     const detail = detailRef.current;
     if (!detail) return undefined;
+    detail.scrollTop = 0;
     const scrollRoot = detail.closest(".utility-view");
     let frame = 0;
     const applyDetailViewport = () => {
@@ -115,7 +116,7 @@ function ArchiveView({ archive, onStart, onImportDemo, onReadPage }) {
       <div className="archive-tools">
         <label className="archive-search">
           <MagnifyingGlass size={18} />
-          <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索文字或地点" />
+          <input value={query} onChange={(event) => setQuery(event.target.value)} maxLength={200} placeholder="搜索正文、评论或地点" />
         </label>
         <div className="archive-filters" aria-label="内容类型">
           {archiveFilters.map((item) => (
@@ -137,7 +138,7 @@ function ArchiveView({ archive, onStart, onImportDemo, onReadPage }) {
           entries={visibleEntries}
           selectedId={selectedEntry?.id || ""}
           onSelect={setSelectedId}
-          hasMore={Boolean(!archive.isDemo && page?.hasMore)}
+          hasMore={Boolean(!archive.isDemo && page?.hasMore && !pageError)}
           loading={pageLoading}
           onLoadMore={loadMoreEntries}
         />
@@ -182,7 +183,7 @@ function ArchiveView({ archive, onStart, onImportDemo, onReadPage }) {
           ) : <p className="detail-placeholder">从左侧选择一条内容查看详情。</p>}
         </aside>
       </div>
-      {pageError && <div className="timeline-error" role="alert"><WarningCircle size={15} />{pageError}</div>}
+      {pageError && <div className="timeline-error" role="alert"><WarningCircle size={15} />{pageError}{page?.hasMore && <button type="button" onClick={loadMoreEntries}>重试加载</button>}</div>}
       {viewer && (
         <MediaViewer
           media={viewer.media}

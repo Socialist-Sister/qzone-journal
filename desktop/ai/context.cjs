@@ -11,15 +11,15 @@ const AI_SCOPE_PROMPT = `你是“空间备份”的个人档案整理员。你�
 function compactArchive(archive) {
   const entries = Array.isArray(archive?.entries) ? archive.entries.slice(0, 500) : [];
   return {
-    profileName: String(archive?.profileName || "个人空间"),
+    profileName: archive?.isDemo ? "演示空间" : "个人空间",
     totalEntries: Math.max(Array.isArray(archive?.entries) ? archive.entries.length : 0, Number(archive?.stats?.total) || 0),
-    entries: entries.map((entry) => ({
-      id: String(entry.id || ""),
+    entries: entries.map((entry, index) => ({
+      id: String(index + 1),
       type: String(entry.type || "post"),
       date: String(entry.date || ""),
-      title: entry.title ? String(entry.title).slice(0, 160) : undefined,
+      title: entry.title ? normalizeQzoneMentions(entry.title).slice(0, 160) : undefined,
       text: normalizeQzoneMentions(entry.text).slice(0, 2400),
-      location: entry.location ? String(entry.location).slice(0, 120) : undefined,
+      location: entry.location ? normalizeQzoneMentions(entry.location).slice(0, 120) : undefined,
       imageCount: Array.isArray(entry.images) ? entry.images.length : 0,
       likeCount: Math.max(Array.isArray(entry.likes) ? entry.likes.length : 0, Number(entry.likeCount) || 0),
       commentCount: Math.max(Array.isArray(entry.comments) ? entry.comments.length : 0, Number(entry.commentCount) || 0),

@@ -66,6 +66,7 @@ async function run() {
         if (["complete", "error", "cancelled"].includes(message?.type)) {
           clearTimeout(timeout);
           child.off("message", onMessage);
+          child.off("error", onError);
           resolve({ message, progress });
         }
       };
@@ -117,6 +118,13 @@ async function run() {
     assert.equal(incremental.message.mode, "incremental");
     assert.deepEqual(incremental.message.changes, { added: 0, updated: 0, skipped: 1 });
 
+    const changedLikes = await runJob({
+      ...baseJob, jobId: "likes-changed",
+      testEntries: [{ ...baseJob.testEntries[0], metrics: { commentCount: 1, likeCount: 3 } }],
+      testLikeDetails: { "test-post-1": { total: 3, likes: [{ name: "甲" }, { name: "乙" }, { name: "丙" }] } },
+    });
+    assert.equal(changedLikes.message.counts.visibleLikes, 3, "new total invalidates a fresh liker list");
+
     const interactionPartial = await runJob({
       ...baseJob,
       jobId: "collector-like-partial-smoke",
@@ -147,6 +155,8 @@ async function run() {
     assert.equal(partialCheckpoint.phase, "partial");
     assert.equal(partialCheckpoint.counts.entries, 3);
 
+    assert.equal(partial.progress.some((event) => event.phase === "collecting_likes"), false);
+    assert.equal(partialCheckpoint.cursors.posts, "20");
     const midLikePartialRoot = path.join(rootPath, "mid-like-partial");
     const partialDetails = await runJob({
       ...baseJob, archiveRoot: midLikePartialRoot, jobId: "collector-mid-like-partial",
@@ -158,6 +168,14 @@ async function run() {
     assert.equal(partialNames[0].likes[0].name, "已保存的点赞者");
     assert.equal(partialNames[0].sourceMeta.likeDetailsStatus, "partial");
     assert.equal(JSON.stringify(partialNames[0].likes).includes("uin"), false);
+
+    const resumed = await runJob({
+      ...baseJob, archiveRoot: midLikePartialRoot, jobId: "resume-likes",
+      testEntries: [{ ...baseJob.testEntries[0], likes: [], metrics: { commentCount: 1, likeCount: 3 } }],
+      testLikeDetails: { "test-post-1": { total: 3, likes: [{ name: "甲" }, { name: "乙" }, { name: "丙" }] } },
+    });
+    assert.equal(resumed.message.mode, "incremental", "interrupted likes do not force another full post scan");
+    assert.equal(resumed.message.counts.visibleLikes, 3);
 
     const cookieStatus = analyzeQzoneCookies([
       { name: "uin", value: "o12345678", domain: ".qq.com" },

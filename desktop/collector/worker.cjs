@@ -1,5 +1,7 @@
+const { enrichLikes } = require("./likes.cjs");
+const { createTaskPool, createKeyedQueue, mapWithConcurrency, remainingPageDelay } = require("./scheduling.cjs");
 const { ArchiveStore } = require("../archive/store.cjs");
-const { MOOD_PAGE_SIZE, abortableDelay, createCollectionPlan, downloadMedia, readLimitedResponseBody, fetchLikeList, fetchMoodPage, probeSession } = require("./qzone-adapter.cjs");
+const { MOOD_PAGE_SIZE, abortableDelay, createCollectionPlan, downloadMedia, readLimitedResponseBody, fetchMoodPage, probeSession } = require("./qzone-adapter.cjs");
 const { isAuthenticationFailure } = require("./qzone-parser.cjs");
 
 const parentPort = process.parentPort;
@@ -19,33 +21,28 @@ function throwIfCancelled() {
   throw error;
 }
 
-async function mapWithConcurrency(items, limit, mapper) {
-  const results = new Array(items.length);
-  let nextIndex = 0;
-  let failed = false;
-  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (!failed && nextIndex < items.length) {
-      const index = nextIndex;
-      nextIndex += 1;
-      try { results[index] = await mapper(items[index], index); }
-      catch (error) { failed = true; throw error; }
-    }
-  });
-  const settled = await Promise.allSettled(workers);
-  const rejection = settled.find((result) => result.status === "rejected");
-  if (rejection) throw rejection.reason;
-  return results;
-}
-
 async function run(job) {
   if (activeJob) throw new Error("采集进程中已有任务正在运行");
   activeJob = job;
   activeAbortController = new AbortController();
   const store = new ArchiveStore(job.archiveRoot);
+  let initialized = false;
   let counts = { entries: 0, media: 0, mediaBytes: 0, comments: 0, likes: 0 };
   const mediaFailures = [];
   const pageDiagnostics = [];
   const mediaRequests = new Map();
+  const runMedia = createTaskPool(3);
+  const commitEntry = createTaskPool(1);
+  const processSource = createKeyedQueue();
+  const startedAt = Date.now();
+  const timings = { pageFetchMs: 0, pageProcessingMs: 0, pageWaitMs: 0, likesMs: 0 };
+  let likesStartedAt = 0;
+  let downloadedFiles = 0;
+  const writeTimings = (outcome) => store.writeDiagnostic("collection-performance", {
+    outcome, ...timings,
+    likesMs: likesStartedAt ? Date.now() - likesStartedAt : timings.likesMs,
+    totalMs: Date.now() - startedAt, downloadedBytes, downloadedFiles, mediaConcurrency: 3,
+  }).catch(() => undefined);
   let downloadedBytes = 0;
   let lastMediaProgress = 0;
   let activeCursors = {};
@@ -60,12 +57,14 @@ async function run(job) {
 
   try {
     emit("progress", { jobId: job.jobId, progress: 5, phase: "initializing", message: "正在建立本地归档目录…" });
-    const previousCheckpoint = await store.readCheckpoint();
     const initialization = await store.initialize({ ownerUin: job.ownerUin, jobId: job.jobId, options: job.options });
+    initialized = true;
+    const previousCheckpoint = initialization.previousCheckpoint;
     counts = await store.summarize();
     const previousAdapter = String(previousCheckpoint?.cursors?.postAdapter || "");
     const canResume = !initialization.migrationRequired
-      && ["collecting_posts", "cancelled", "failed", "partial"].includes(previousCheckpoint?.phase)
+      && (Boolean(previousCheckpoint?.cursors?.posts) || previousCheckpoint?.cursors?.postsPending === true)
+      && previousCheckpoint.phase !== "complete"
       && ["mood_list", "feeds3_personal"].includes(previousAdapter);
     let resumeCursor = canResume ? String(previousCheckpoint?.cursors?.posts || "") : "";
     let resumeAdapter = canResume ? previousAdapter : "mood_list";
@@ -73,7 +72,7 @@ async function run(job) {
     const fullScanDue = !Number.isFinite(lastFullScanAt) || Date.now() - lastFullScanAt >= 30 * 24 * 60 * 60 * 1000;
     const mediaRepairDue = job.options.includeMedia && await store.hasPendingMedia();
     incrementalMode = counts.entries > 0 && !canResume && !initialization.migrationRequired && !fullScanDue && !mediaRepairDue;
-    activeCursors = { posts: resumeCursor, postAdapter: resumeAdapter, likes: 0 };
+    activeCursors = { posts: resumeCursor, postAdapter: resumeAdapter, postsPending: true, likes: 0 };
     throwIfCancelled();
     await store.writeCheckpoint({ jobId: job.jobId, phase: "session_check", cursors: activeCursors, counts });
 
@@ -91,14 +90,14 @@ async function run(job) {
       incrementalMode = false;
       resumeCursor = "";
       resumeAdapter = "mood_list";
-      activeCursors = { posts: "", postAdapter: resumeAdapter, likes: 0 };
+      activeCursors = { posts: "", postAdapter: resumeAdapter, postsPending: true, likes: 0 };
     }
     const plan = createCollectionPlan(job.options);
     throwIfCancelled();
     await store.writeDiagnostic("collection-plan", { items: plan });
     let cursor = resumeCursor;
     let postAdapter = resumeAdapter;
-    activeCursors = { posts: cursor, postAdapter, likes: 0 };
+    activeCursors = { posts: cursor, postAdapter, postsPending: true, likes: 0 };
     await store.writeCheckpoint({ jobId: job.jobId, phase: "adapter_ready", cursors: activeCursors, counts });
 
     const needsPostStream = job.options.items.some((item) => ["posts", "comments", "likes"].includes(item));
@@ -106,12 +105,13 @@ async function run(job) {
       let pageNumber = 0;
       let processedEntries = 0;
       let hasMore = true;
-      const seenCursors = new Set();
+      const seenCursors = new Set([cursor]);
       while (hasMore && pageNumber < 500) {
         throwIfCancelled();
         pageNumber += 1;
         let page;
         let pageError = null;
+        const pageFetchStartedAt = Date.now();
         try {
           if (job.testMode && Number(job.testAuthAfterPage) === pageNumber) {
             const error = new Error("simulated later-page authentication failure");
@@ -131,10 +131,11 @@ async function run(job) {
             });
         } catch (error) {
           pageError = error;
-        }
+        } finally { timings.pageFetchMs += Date.now() - pageFetchStartedAt; }
+        const pageReadyAt = Date.now();
         if (pageError) {
           const recoverableBoundary = isAuthenticationFailure(pageError?.code) || pageError?.code === "QZONE_MOOD_RATE_LIMITED";
-          if (recoverableBoundary && processedEntries > 0) {
+          if (recoverableBoundary && pageNumber > 1 && counts.entries > 0) {
             paginationTruncated = { code: String(pageError.code), pageNumber, postAdapter };
             await store.writeDiagnostic("pagination-truncated", {
               reason: "later_page_rejected",
@@ -157,6 +158,9 @@ async function run(job) {
           };
         }
         if (page.resumeCursorReset) {
+          cursor = "";
+          seenCursors.clear();
+          activeCursors = { posts: "", postAdapter, postsPending: true, likes: 0 };
           await store.writeDiagnostic("resume-cursor-reset", {
             reason: "saved_cursor_rejected",
             parserCode: String(page.diagnostic?.rejectedCursorCode || ""),
@@ -175,7 +179,8 @@ async function run(job) {
           await store.writeDiagnostic("feed-pages", { pages: pageDiagnostics.slice(-100) });
         }
         const pageChanges = { added: 0, updated: 0, skipped: 0 };
-        for (const sourceEntry of page.entries) {
+        const processingStartedAt = Date.now();
+        await mapWithConcurrency(page.entries, 3, (sourceEntry) => processSource(`${sourceEntry.type}:${sourceEntry.sourceId}`, async () => {
           throwIfCancelled();
           const embeddedLikeCount = Math.max(sourceEntry.likes?.length || 0, Number(sourceEntry.metrics?.likeCount) || 0);
           const embeddedCommentCount = Math.max(sourceEntry.comments?.length || 0, Number(sourceEntry.metrics?.commentCount) || 0);
@@ -186,12 +191,14 @@ async function run(job) {
           const inspection = await store.inspectEntry(sourceEntry, {
             includeComments: job.options.includeComments && hasEmbeddedCommentState,
             includeLikes: job.options.includeLikes && hasEmbeddedLikeState,
+            partialComments: job.options.includeComments && !hasEmbeddedCommentState,
+            partialLikes: job.options.includeLikes && !hasEmbeddedLikeState,
             includeMedia: job.options.includeMedia,
           });
           if (inspection.change === "skipped") {
             changes.skipped += 1;
             pageChanges.skipped += 1;
-            continue;
+            return;
           }
           const entry = {
             ...inspection.entry,
@@ -199,7 +206,8 @@ async function run(job) {
           };
           const mediaKey = (media) => `${media?.kind === "video" ? "video" : "image"}:${String(media?.sourceUrl || media?.posterSourceUrl || "")}`;
           const existingMedia = new Map((inspection.existing?.media || []).map((media) => [mediaKey(media), media]));
-          entry.media = await mapWithConcurrency(inspection.entry.media || [], 3, async (media) => {
+          entry.media = await mapWithConcurrency(inspection.entry.media || [], 3, (media) => runMedia(async () => {
+            throwIfCancelled();
             const preserved = existingMedia.get(mediaKey(media));
             if (!job.options.includeMedia) return preserved || media;
             if (job.testMode) return media;
@@ -221,10 +229,10 @@ async function run(job) {
                             lastMediaProgress = Date.now();
                             emit("progress", { jobId: job.jobId, phase: "downloading_media",
                               progress: Math.min(91, 30 + Math.round(60 * processedEntries / Math.max(1, Number(page.total) || processedEntries + 20))),
-                              message: `正在保存${kind === "video" ? "视频" : "图片"}，本轮已下载 ${(downloadedBytes / 1024 / 1024).toFixed(1)} MB…`, changes });
+                              message: `正在保存${kind === "video" ? "视频" : "图片"}，已归档 ${processedEntries} 条，本轮已下载 ${(downloadedBytes / 1024 / 1024).toFixed(1)} MB…`, changes });
                           }
                         })),
-                    }).finally(() => mediaRequests.delete(requestKey));
+                    }).then((result) => { downloadedFiles += 1; return result; }).finally(() => mediaRequests.delete(requestKey));
                     mediaRequests.set(requestKey, request);
                   }
                   stored = await mediaRequests.get(requestKey);
@@ -274,14 +282,19 @@ async function run(job) {
               }
               return { ...nextMedia, downloadError: String(error?.message || error).slice(0, 300) };
             }
+          }));
+          await commitEntry(async () => {
+            throwIfCancelled();
+            await store.writeEntry(entry, inspection.existing);
+            changes[inspection.change] += 1;
+            changedSourceIds.add(String(entry.sourceId));
+            pageChanges[inspection.change] += 1;
+            processedEntries += 1;
           });
-          await store.writeEntry(entry);
-          changes[inspection.change] += 1;
-          changedSourceIds.add(String(entry.sourceId));
-          pageChanges[inspection.change] += 1;
-          processedEntries += 1;
-        }
-        await store.flushIndexes();
+        })).finally(() => { timings.pageProcessingMs += Date.now() - processingStartedAt; });
+        // The dirty marker protects the rebuildable index between checkpoints.
+        await store.flushMediaIndex();
+        if (pageNumber % 10 === 0) await store.flushEntryIndex();
         counts = await store.summarize();
         const nextCursor = String(page.cursor || "");
         const reachedKnownPage = incrementalMode
@@ -304,14 +317,26 @@ async function run(job) {
           message,
           changes,
         });
-        await store.writeCheckpoint({ jobId: job.jobId, phase: "collecting_posts", cursors: { posts: nextCursor, postAdapter }, counts });
-        hasMore = Boolean(!reachedKnownPage && page.hasMore && nextCursor && nextCursor !== cursor && !seenCursors.has(nextCursor));
-        if (nextCursor) seenCursors.add(nextCursor);
-        cursor = nextCursor;
-        activeCursors = { posts: cursor, postAdapter, likes: 0 };
+        hasMore = Boolean(!reachedKnownPage && page.hasMore);
+        if (hasMore && (!nextCursor || seenCursors.has(nextCursor))) {
+          paginationTruncated = { code: "QZONE_CURSOR_STALLED", pageNumber, postAdapter };
+          await store.writeDiagnostic("pagination-truncated", {
+            reason: nextCursor ? "repeated_cursor" : "missing_cursor", pageNumber, postAdapter, savedEntries: counts.entries,
+          });
+          hasMore = false;
+        } else {
+          cursor = hasMore ? nextCursor : "";
+          seenCursors.add(cursor);
+        }
+        activeCursors = { posts: cursor, postAdapter, postsPending: hasMore || Boolean(paginationTruncated), likes: 0 };
+        await store.writeCheckpoint({ jobId: job.jobId, phase: "collecting_posts", cursors: activeCursors, counts });
         if (hasMore && !job.testMode) {
           const baseDelay = postAdapter === "mood_list" ? 450 : 1200;
-          await abortableDelay(baseDelay + Math.floor(Math.random() * 450), activeAbortController.signal);
+          // Media processing already provides spacing between page requests.
+          const waitMs = remainingPageDelay(baseDelay + Math.floor(Math.random() * 450), Date.now() - pageReadyAt);
+          const waitStartedAt = Date.now();
+          if (waitMs) await abortableDelay(waitMs, activeAbortController.signal);
+          timings.pageWaitMs += Date.now() - waitStartedAt;
         }
       }
       if (hasMore) throw new Error("说说页数超过 500 页安全限制，已保存恢复点，可再次运行继续");
@@ -324,123 +349,17 @@ async function run(job) {
 
     if (mediaFailures.length) await store.writeDiagnostic("media-download-failures", { count: mediaFailures.length, items: mediaFailures });
 
-    if (job.options.includeLikes && counts.entries > 0) {
-      let likeCursor = 0;
-      let inspectedLikes = 0;
-      let hasMoreLikeEntries = true;
-      const likeDiagnostics = [];
-      while (hasMoreLikeEntries && !interactionTruncated) {
-        throwIfCancelled();
-        const page = await store.readEntriesPage({ cursor: likeCursor, limit: 20, type: "post" });
-        if (!page.entries.length) break;
-        for (const storedEntry of page.entries) {
-          throwIfCancelled();
-          inspectedLikes += 1;
-          activeCursors = { posts: cursor, postAdapter, likes: inspectedLikes };
-          const fetchedAt = Date.parse(String(storedEntry.sourceMeta?.likeDetailsFetchedAt || ""));
-          const fresh = Number.isFinite(fetchedAt)
-            && Date.now() - fetchedAt < 24 * 60 * 60 * 1000
-            && ["complete", "empty"].includes(storedEntry.sourceMeta?.likeDetailsStatus);
-          if (fresh) continue;
-
-          const currentLikes = Array.isArray(storedEntry.likes) ? storedEntry.likes : [];
-          const currentTotal = Math.max(currentLikes.length, Number(storedEntry.metrics?.likeCount) || 0);
-          const embeddedComplete = Boolean(storedEntry.sourceMeta?.likeCountReported) && currentLikes.length >= currentTotal;
-          let result;
-          try {
-            if (job.testMode && job.testLikeErrorCode) {
-              const error = new Error("simulated like-list boundary");
-              error.code = job.testLikeErrorCode;
-              throw error;
-            }
-            result = embeddedComplete
-              ? { likes: currentLikes, total: currentTotal, diagnostics: [] }
-              : job.testMode
-                ? job.testLikeDetails?.[storedEntry.sourceId] || { likes: currentLikes, total: currentTotal, diagnostics: [] }
-                : await fetchLikeList({
-                  uin: job.ownerUin,
-                  tid: storedEntry.sourceId,
-                  gTk: job.gTk,
-                  signal: activeAbortController.signal,
-                });
-          } catch (error) {
-            if (activeAbortController.signal.aborted) throw error;
-            interactionTruncated = {
-              code: String(error?.code || "QZONE_INTERACTION_UNAVAILABLE"),
-              reason: isAuthenticationFailure(error?.code) ? "authentication" : error?.code === "QZONE_INTERACTION_RATE_LIMITED" ? "rate_limited" : "unavailable",
-              processed: inspectedLikes - 1,
-            };
-            await store.writeDiagnostic("like-enrichment-partial", {
-              reason: interactionTruncated.reason,
-              parserCode: interactionTruncated.code,
-              processedEntries: interactionTruncated.processed,
-              totalEntries: page.page.total,
-              response: error?.diagnostic || null,
-            });
-            break;
-          }
-
-          const nextLikes = (Array.isArray(result.likes) ? result.likes : []).slice(0, 3000).map((person) => ({
-            name: String(person?.name || person?.nickname || "QQ 用户"),
-            source: String(person?.source || "qzone_like_list"),
-          }));
-          if (result.partial) {
-            const knownNames = new Set(nextLikes.map((person) => person.name));
-            for (const person of currentLikes) {
-              const name = String(person?.name || person?.nickname || person || "QQ 用户");
-              if (!knownNames.has(name) && nextLikes.length < 3000) { nextLikes.push({ name, source: "previous_archive" }); knownNames.add(name); }
-            }
-          }
-          const nextTotal = Math.max(nextLikes.length, currentTotal, Number(result.total) || 0);
-          const now = new Date().toISOString();
-          const updatedEntry = {
-            ...storedEntry,
-            likes: nextLikes,
-            metrics: { ...(storedEntry.metrics || {}), likeCount: nextTotal },
-            sourceMeta: {
-              ...(storedEntry.sourceMeta || {}),
-              likeDetailsFetchedAt: now,
-              likeDetailsStatus: result.partial ? "partial" : nextLikes.length ? "complete" : "empty",
-            },
-          };
-          const beforeNames = currentLikes.map((person) => String(person?.name || person?.nickname || person || "")).join("\n");
-          const afterNames = nextLikes.map((person) => person.name).join("\n");
-          const interactionChanged = beforeNames !== afterNames || currentTotal !== nextTotal;
-          await store.writeEntry(updatedEntry);
-          if (interactionChanged && !changedSourceIds.has(String(storedEntry.sourceId))) {
-            changes.updated += 1;
-            changedSourceIds.add(String(storedEntry.sourceId));
-          }
-          if (result.diagnostics?.length && likeDiagnostics.length < 100) {
-            likeDiagnostics.push({ entryNumber: inspectedLikes, pages: result.diagnostics });
-          }
-          counts = await store.summarize();
-          const interactionProgress = Math.min(95, 92 + Math.floor(3 * inspectedLikes / Math.max(1, page.page.total)));
-          emit("progress", {
-            jobId: job.jobId,
-            progress: interactionProgress,
-            phase: "collecting_likes",
-            message: `正在补充点赞名单（${inspectedLikes}/${page.page.total}）…`,
-            changes,
-          });
-          await store.writeCheckpoint({ jobId: job.jobId, phase: "collecting_likes", cursors: activeCursors, counts });
-          if (result.partial) {
-            interactionTruncated = { code: result.partialCode, processed: inspectedLikes, reason: "incomplete" };
-            await store.writeDiagnostic("like-enrichment-partial", { parserCode: result.partialCode, processedEntries: inspectedLikes });
-            break;
-          }
-          if (!embeddedComplete && !job.testMode) {
-            await abortableDelay(1600 + Math.floor(Math.random() * 700), activeAbortController.signal);
-          }
-        }
-        await store.flushIndexes();
-        likeCursor = Number(page.page.nextCursor || 0);
-        hasMoreLikeEntries = Boolean(page.page.hasMore && page.page.nextCursor);
-      }
-      if (likeDiagnostics.length) await store.writeDiagnostic("like-enrichment-pages", { items: likeDiagnostics });
+    await store.flushIndexes();
+    if (job.options.includeLikes && counts.entries > 0 && !paginationTruncated) {
+      likesStartedAt = Date.now();
+      interactionTruncated = await enrichLikes({
+        store, job, signal: activeAbortController.signal, cursors: activeCursors,
+        changes, changedSourceIds, emit, throwIfCancelled,
+      });
       counts = await store.summarize();
     }
 
+    if (likesStartedAt) { timings.likesMs = Date.now() - likesStartedAt; likesStartedAt = 0; }
     emit("progress", { jobId: job.jobId, progress: 96, phase: "archive_ready", message: "正在写入归档清单与本地索引…" });
     throwIfCancelled();
     if (parserMigration) counts = await store.mergeParserMigrationPrevious(parserMigration);
@@ -458,6 +377,7 @@ async function run(job) {
       await store.commitParserMigration(parserMigration);
       parserMigration = null;
     }
+    await writeTimings(paginationTruncated || interactionTruncated ? "partial" : "complete");
     emit("complete", {
       jobId: job.jobId,
       progress: 100,
@@ -482,7 +402,7 @@ async function run(job) {
     });
   } catch (error) {
     const cancelled = activeAbortController?.signal.aborted;
-    try {
+    if (initialized) try {
       await store.flushIndexes();
       counts = await store.summarize();
       if (parserMigration) {
@@ -505,6 +425,7 @@ async function run(job) {
     } catch {
       // Preserve the original collector error.
     }
+    if (initialized) await writeTimings(cancelled ? "cancelled" : "error");
     emit(cancelled ? "cancelled" : "error", {
       jobId: job.jobId,
       archivePath: job.archiveRoot,

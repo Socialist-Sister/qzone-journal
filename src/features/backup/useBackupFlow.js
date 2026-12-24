@@ -16,6 +16,7 @@ function useBackupFlow({ onClose, onComplete, onAccountChange }) {
   const [forceReauthenticate, setForceReauthenticate] = useState(false);
   const [backupDirectory, setBackupDirectory] = useState("文档/空间备份");
   const activeJobIdRef = useRef("");
+  const startingRef = useRef(false);
   const nativeCollectorAvailable = Boolean(window.desktop?.qzone?.startCollection);
   const dialogRef = useDialogFocus({ canClose: step !== "progress", onClose });
 
@@ -23,45 +24,37 @@ function useBackupFlow({ onClose, onComplete, onAccountChange }) {
     if (!window.desktop?.qzone?.onCollectorEvent) return undefined;
     return window.desktop.qzone.onCollectorEvent((event) => {
       if (!event?.jobId) return;
-      if (!activeJobIdRef.current) activeJobIdRef.current = event.jobId;
+      if (startingRef.current && !activeJobIdRef.current) activeJobIdRef.current = event.jobId;
       if (event.jobId !== activeJobIdRef.current) return;
       if (event.type === "progress") {
-        setProgress(event.progress);
+        setProgress((current) => Math.max(current, event.progress));
         setProgressMessage(event.message || "正在整理本地归档…");
         return;
       }
+      startingRef.current = false;
+      activeJobIdRef.current = "";
+      setCancelling(false);
       if (event.type === "complete") {
-        activeJobIdRef.current = "";
         setProgress(100);
         setCollectionResult(event);
         setStep("success");
         void onAccountChange?.();
         return;
       }
+      // Main clears the temporary login on every terminal path.
+      setStep("connect");
+      setForceReauthenticate(true);
       if (event.type === "cancelled") {
-        activeJobIdRef.current = "";
-        setCancelling(false);
         setFlowError(event.message || "采集任务已取消，恢复点已经保留");
-        setStep("choose");
-        void onAccountChange?.();
-        return;
+      } else if (event.phase === "authentication_required") {
+        const saved = event.counts?.entries || 0;
+        setFlowError(saved > 0
+          ? `QQ 拒绝了后续请求或会话需要刷新。本地档案现有 ${saved} 条内容，已登记到“我的档案”；重新扫码后可以从恢复点继续。`
+          : "QQ 会话需要刷新，目前还没有取得可归档内容；请重新扫码后再试。");
+      } else {
+        setFlowError(event.message || "采集进程未能完成，请稍后重试");
       }
-      if (event.type === "error") {
-        activeJobIdRef.current = "";
-        setCancelling(false);
-        if (event.phase === "authentication_required") {
-          setForceReauthenticate(true);
-          const saved = event.counts?.entries || 0;
-          setFlowError(saved > 0
-            ? `QQ 拒绝了后续请求或会话需要刷新。本地档案现有 ${saved} 条内容，已登记到“我的档案”；重新扫码后可以从恢复点继续。`
-            : "QQ 会话需要刷新，目前还没有取得可归档内容；请重新扫码后再试。");
-          setStep("connect");
-        } else {
-          setFlowError(event.message || "采集进程未能完成，请稍后重试");
-          setStep("choose");
-        }
-        void onAccountChange?.();
-      }
+      void onAccountChange?.();
     });
   }, []);
 
@@ -115,19 +108,19 @@ function useBackupFlow({ onClose, onComplete, onAccountChange }) {
     setProgressMessage("正在启动独立采集进程…");
     setStep("progress");
     if (!nativeCollectorAvailable) return;
+    startingRef.current = true;
     try {
       const result = await window.desktop.qzone.startCollection({ items: selected });
+      if (!startingRef.current || activeJobIdRef.current) return;
       activeJobIdRef.current = result.jobId;
+      setProgressMessage("正在建立本地归档目录…");
     } catch (error) {
       const message = readableError(error);
-      if (/QQ.*(?:登录|会话)|重新扫码/.test(message)) {
-        setForceReauthenticate(true);
-        setFlowError("QQ 空间会话尚未完整建立，请重新扫码并等待登录窗口自动关闭。");
-        setStep("connect");
-      } else {
-        setFlowError(message);
-        setStep("choose");
-      }
+      setForceReauthenticate(true);
+      setFlowError(message);
+      setStep("connect");
+    } finally {
+      startingRef.current = false;
     }
   };
 

@@ -1,7 +1,7 @@
+const { atomicWriteJson } = require("../storage.cjs");
 const { app } = require("electron");
 const fs = require("node:fs/promises");
 const path = require("node:path");
-const { randomUUID } = require("node:crypto");
 
 function appPreferencesPath() {
   return path.join(app.getPath("userData"), "app-preferences.json");
@@ -29,16 +29,12 @@ async function readAppPreferences() {
     defaultBackupDirectory(),
     backupDirectory,
     ...(Array.isArray(stored?.knownBackupDirectories) ? stored.knownBackupDirectories : []),
-  ].map((value) => normalizeStoredDirectory(value)))].slice(-20);
+  ].map((value) => normalizeStoredDirectory(value)))];
   return { version: 1, backupDirectory, knownBackupDirectories };
 }
 
-async function saveAppPreferences(preferences) {
-  const target = appPreferencesPath();
-  const temporary = `${target}.${randomUUID()}.tmp`;
-  await fs.mkdir(path.dirname(target), { recursive: true });
-  await fs.writeFile(temporary, `${JSON.stringify(preferences, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-  await fs.rename(temporary, target);
+function saveAppPreferences(preferences) {
+  return atomicWriteJson(appPreferencesPath(), preferences);
 }
 
 async function setBackupDirectory(directory) {
@@ -47,7 +43,7 @@ async function setBackupDirectory(directory) {
   const next = {
     version: 1,
     backupDirectory,
-    knownBackupDirectories: [...new Set([...preferences.knownBackupDirectories, backupDirectory])].slice(-20),
+    knownBackupDirectories: [...new Set([...preferences.knownBackupDirectories, backupDirectory])],
   };
   await fs.mkdir(backupDirectory, { recursive: true });
   await saveAppPreferences(next);

@@ -1,4 +1,4 @@
-# 应用结构（v0.7.4-alpha）
+# 应用结构（v0.8.0）
 
 这轮重构保留 Electron + React、Utility Process 采集、逐条 JSON 档案和增量索引。目的是让功能修改落到明确模块，避免页面、权限和数据转换继续集中在两个入口。没有引入数据库、状态管理框架或新依赖。
 
@@ -26,6 +26,11 @@
 | `desktop/main.cjs` | 组装服务、注册 IPC、应用启动及退出 |
 | `desktop/window.cjs` | 主窗口、可信来源、权限、导航与外链策略 |
 | `desktop/ipc/` | 按应用、档案、AI 分组的显式 IPC 注册及输入约束 |
+| desktop/storage.cjs | 共用的同目录临时写入、替换和失败清理 |
+| desktop/archive/search.cjs | 索引与导出共用的正文、评论和昵称匹配 |
+| desktop/collector/scheduling.cjs | 并发上限、相同来源的串行处理、请求间隔 |
+| desktop/collector/likes.cjs | 名单补充、已有数据复用和部分完成状态 |
+| desktop/services/archive-access.cjs | 读写协调，避免读索引和修复操作与采集冲突 |
 | `desktop/services/archives.cjs` | 获准目录、账号索引、分页读取、修复、回收站删除 |
 | `desktop/services/collector.cjs` | 单一采集任务所有权、启动锁、Utility Process、会话清理及终止索引 |
 | `desktop/services/exports.cjs` | 导出任务锁、文件选择、进度、原子输出与 PDF 窗口 |
@@ -39,12 +44,12 @@
 
 ## 兼容和验证
 
-- 档案目录 schema、条目索引、解析器版本（10）、预加载接口和偏好键保持兼容；无需为这次重构重新采集。
+- 档案目录结构、解析器版本（10）、预加载接口和偏好键保持兼容。条目索引版本 3 由本机逐条 JSON 重建，增加评论匹配，超长内容按需读取原记录。
 - 界面布局及 CSS 保持不变；不调整图片/视频原序、全屏权限和临时登录会话约束。
 - `pnpm run test:contracts` 从存储分页、条目转换一直检查到前端媒体入口，并通过真实 Electron 主入口验证目录、账号档案、分页及搜索 IPC。
 - `pnpm run test:all` 覆盖上述契约及原有档案、安全、采集、会话、桌面、导出、压力、AI 和 Sites 测试。
 - 桌面视频夹具采用显式帧请求，并等待视频元素就绪，避免隐藏窗口调度造成的偶发失败；仍实际验证视频播放和原生全屏。
-- 重构前源码快照位于 `artifacts/review-0.7.4/baseline/source-before-refactor.zip`；日志和截图在同级目录。
+- 公开 0.7.0 之前的历史重构快照位于 `artifacts/review-0.7.4/baseline/source-before-refactor.zip`；日志和截图在同级目录。
 
 ## 后续按证据推进
 

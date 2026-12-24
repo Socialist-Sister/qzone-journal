@@ -150,6 +150,25 @@ test("release configuration includes icon, portable archive, checksums and suppl
 });
 
 
+test("portable zip marks the Chinese executable name as UTF-8", { skip: process.platform !== "win32" }, async (context) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "qzone-portable-"));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const scripts = path.join(root, "scripts");
+  const output = path.join(root, "release", "sample");
+  await fs.mkdir(scripts);
+  await fs.mkdir(path.join(output, "win-unpacked"), { recursive: true });
+  await fs.copyFile(path.join(__dirname, "../scripts/prepare-portable.mjs"), path.join(scripts, "prepare-portable.mjs"));
+  await fs.writeFile(path.join(root, "package.json"), JSON.stringify({ version: "fixture" }));
+  await fs.writeFile(path.join(output, "win-unpacked", "空间备份.exe"), "fixture");
+  const { execFileSync } = require("node:child_process");
+  execFileSync(process.execPath, ["scripts/prepare-portable.mjs", "sample"], { cwd: root, windowsHide: true });
+  const zip = await fs.readFile(path.join(output, "QZoneJournal-fixture-portable.zip"));
+  const index = zip.lastIndexOf(Buffer.from("win-unpacked/空间备份.exe"));
+  assert.ok(index >= 46);
+  assert.equal(zip.readUInt32LE(index - 46), 0x02014b50);
+  assert.ok(zip.readUInt16LE(index - 46 + 8) & 0x0800);
+});
+
 test("bounded streams await the sink, reject truncation and cancel after disk failure", async () => {
   let cancelled = false;
   const stream = new ReadableStream({ pull(controller) { controller.enqueue(Uint8Array.of(1, 2)); }, cancel() { cancelled = true; } });

@@ -69,7 +69,9 @@ async function run() {
     diagnosticExportCalls += 1;
     return { exported: true, fileName: "空间备份-脱敏诊断-20260830.json", archiveCount: 2 };
   });
-  ipcMain.handle("desktop:ai:generate-review", async () => {
+  let requestedReviewModel;
+  ipcMain.handle("desktop:ai:generate-review", async (_event, payload) => {
+    requestedReviewModel = payload.selection;
     await new Promise((resolve) => setTimeout(resolve, 180));
     return {
       review: { headline: "演示回顾", summary: "用于验证生成流程。", themes: [{ name: "日常", note: "演示", count: 3 }], moments: [{ year: "2025", text: "演示时刻" }] },
@@ -940,22 +942,35 @@ async function run() {
   await configuredReload;
   const generationFlow = await window.webContents.executeJavaScript(`(async () => {
     const findButton = (label) => [...document.querySelectorAll("button")].find((button) => button.textContent.trim() === label);
-    findButton("AI 回顾")?.click();
-    await new Promise((resolve) => setTimeout(resolve, 60));
-    document.querySelector(".review-model-picker > button")?.click();
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    const modelButtons = [...document.querySelectorAll(".model-picker-menu [role='option']")];
-    modelButtons.find((button) => button.textContent.includes("model-b"))?.click();
-    findButton("生成 AI 回顾")?.click();
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    const waitUntil = async (predicate, label) => {
+      const deadline = performance.now() + 5000;
+      while (!predicate()) {
+        if (performance.now() >= deadline) throw new Error("Timed out waiting for " + label);
+        await new Promise((resolve) => setTimeout(resolve, 16));
+      }
+    };
+    await waitUntil(() => findButton("AI 回顾"), "navigation");
+    findButton("AI 回顾").click();
+    // The demo is replaced by the 10-entry IPC archive after reload. Wait
+    // for both the archive and the provider list before opening the picker.
+    await waitUntil(() => document.querySelector(".ai-ready-card h2")?.textContent.includes("10 条")
+      && document.querySelector(".review-model-picker > button"), "local archive and providers");
+    document.querySelector(".review-model-picker > button").click();
+    const options = () => [...document.querySelectorAll(".model-picker-menu [role='option']")];
+    await waitUntil(() => options().length > 0, "model options");
+    const modelButtons = options();
+    modelButtons.find((button) => button.textContent.includes("model-b")).click();
+    await waitUntil(() => document.querySelector(".review-model-picker strong")?.textContent === "model-b", "model selection");
+    findButton("生成 AI 回顾").click();
+    await waitUntil(() => document.querySelector(".ai-generation-progress"), "generation progress");
     const hasLiveProgress = Boolean(document.querySelector(".ai-generation-progress")) && document.body.innerText.includes("界面不会卡住");
-    await new Promise((resolve) => setTimeout(resolve, 240));
+    await waitUntil(() => document.querySelector(".archive-question-form textarea"), "generated review");
     const question = document.querySelector(".archive-question-form textarea");
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(question, "我有什么特点？");
     question.dispatchEvent(new Event("input", { bubbles: true }));
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    document.querySelector(".archive-question-form button")?.click();
-    await new Promise((resolve) => setTimeout(resolve, 80));
+    await waitUntil(() => document.querySelector(".archive-question-form button:enabled"), "question form");
+    document.querySelector(".archive-question-form button").click();
+    await waitUntil(() => document.querySelector(".answer-evidence"), "answer evidence");
     const pickerRect = document.querySelector(".review-model-picker > button")?.getBoundingClientRect();
     const regenerateRect = findButton("重新生成")?.getBoundingClientRect();
     return {
@@ -969,6 +984,7 @@ async function run() {
   })()`);
   process.stdout.write(`Electron generation flow: ${JSON.stringify(generationFlow)}\n`);
   assert.equal(generationFlow.modelCount, 3);
+  assert.deepEqual(requestedReviewModel, { providerId: "provider-b", model: "model-b" });
   assert.equal(generationFlow.hasLiveProgress, true);
   assert.equal(generationFlow.hasGeneratedReview, true);
   assert.equal(generationFlow.hasStructuredAnswer, true);

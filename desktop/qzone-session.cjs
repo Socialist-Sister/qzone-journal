@@ -1,3 +1,4 @@
+const { atomicWriteJson } = require("./storage.cjs");
 const { app, BrowserWindow, session } = require("electron");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -14,6 +15,7 @@ const AUTH_FAILURE_CODES = new Set([-3, -100, -3000, -10001, -10006]);
 const LEGACY_ACCOUNT_ID = "legacy";
 
 let accountRegistry = null;
+let registryLoading = null;
 let registryWrite = Promise.resolve();
 
 function isAllowedQqUrl(value) {
@@ -180,7 +182,13 @@ function normalizeRegistry(value) {
 }
 
 async function ensureAccountRegistry() {
+  if (registryLoading) return registryLoading;
   if (accountRegistry) return accountRegistry;
+  registryLoading = loadAccountRegistry().finally(() => { registryLoading = null; });
+  return registryLoading;
+}
+
+async function loadAccountRegistry() {
   let stored = null;
   try {
     stored = JSON.parse(await fs.readFile(accountsPath(), "utf8"));
@@ -208,14 +216,8 @@ async function ensureAccountRegistry() {
 }
 
 async function saveAccountRegistry() {
-  const snapshot = JSON.stringify(accountRegistry, null, 2);
-  registryWrite = registryWrite.catch(() => undefined).then(async () => {
-    const target = accountsPath();
-    const temporary = `${target}.${randomUUID()}.tmp`;
-    await fs.mkdir(path.dirname(target), { recursive: true });
-    await fs.writeFile(temporary, `${snapshot}\n`, { encoding: "utf8", mode: 0o600 });
-    await fs.rename(temporary, target);
-  });
+  const snapshot = normalizeRegistry(accountRegistry);
+  registryWrite = registryWrite.catch(() => undefined).then(() => atomicWriteJson(accountsPath(), snapshot));
   return registryWrite;
 }
 
@@ -283,7 +285,18 @@ async function inspectQzoneSession({ validate = false, accountId, account: suppl
   const qzoneSession = session.fromPartition(account.partition, { cache: true });
   const cookies = await qzoneSession.cookies.get({});
   const cookieStatus = analyzeQzoneCookies(cookies);
-  const identityUin = cookieStatus.uin || normalizeUin(account.uin);
+  const expected = normalizeUin(account.uin);
+  if (expected && cookieStatus.uin && expected !== cookieStatus.uin) {
+    if (validate && cookieStatus.authenticated) {
+      await clearQzoneCookies(account.id, account);
+      const error = new Error("扫码账号与当前档案不一致，请使用当前账号扫码，或从顶部账号菜单添加其他账号");
+      error.code = "QZONE_ACCOUNT_MISMATCH";
+      throw error;
+    }
+    return { authenticated: false, accountId: account.id, uin: expected, nickname: account.nickname,
+      avatarUrl: qzoneAvatarUrl(expected), accountLabel: account.accountLabel };
+  }
+  const identityUin = cookieStatus.uin || expected;
   let result = {
     ...cookieStatus,
     uin: identityUin,
@@ -324,6 +337,7 @@ async function updateAccountFromStatus(account, status, { makeActive = false } =
   const before = JSON.stringify(target);
   const uin = normalizeUin(status?.uin);
   const nickname = normalizeNickname(status?.nickname);
+  if (uin && target.uin && uin !== target.uin) throw new Error("当前账号与档案所有者不一致");
   if (uin) target.uin = uin;
   if (nickname) target.nickname = nickname;
   target.avatarUrl = qzoneAvatarUrl(target.uin);
@@ -386,6 +400,7 @@ function configureQzoneSession(qzoneSession) {
 
 async function listQzoneAccounts() {
   const registry = await ensureAccountRegistry();
+  const before = JSON.stringify(registry.accounts);
   const accounts = (await Promise.all(registry.accounts.map(async (account) => {
     const status = await inspectQzoneSession({ account });
     if (status.uin) account.uin = status.uin;
@@ -403,7 +418,7 @@ async function listQzoneAccounts() {
       active: account.id === registry.activeAccountId,
     };
   }))).filter(Boolean);
-  await saveAccountRegistry();
+  if (before !== JSON.stringify(registry.accounts)) await saveAccountRegistry();
   return { activeAccountId: registry.activeAccountId, accounts };
 }
 
@@ -453,7 +468,7 @@ async function openQzoneLogin(parentWindow, { force = false, addAccount = false 
 
   const qzoneSession = session.fromPartition(account.partition, { cache: true });
   configureQzoneSession(qzoneSession);
-  loginWindow = new BrowserWindow({
+  const currentWindow = new BrowserWindow({
     width: 980,
     height: 720,
     minWidth: 760,
@@ -473,14 +488,15 @@ async function openQzoneLogin(parentWindow, { force = false, addAccount = false 
     },
   });
 
-  loginWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (isAllowedQqUrl(url)) void loginWindow?.loadURL(url);
+  loginWindow = currentWindow;
+  currentWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (isAllowedQqUrl(url)) void currentWindow?.loadURL(url);
     return { action: "deny" };
   });
-  loginWindow.webContents.on("will-navigate", (event, url) => {
+  currentWindow.webContents.on("will-navigate", (event, url) => {
     if (!isAllowedQqUrl(url)) event.preventDefault();
   });
-  loginWindow.once("ready-to-show", () => loginWindow?.show());
+  currentWindow.once("ready-to-show", () => currentWindow?.show());
 
   loginPromise = new Promise((resolve, reject) => {
     let settled = false;
@@ -497,15 +513,17 @@ async function openQzoneLogin(parentWindow, { force = false, addAccount = false 
       settled = true;
       clearInterval(timer);
       reject(error);
-      if (loginWindow && !loginWindow.isDestroyed()) loginWindow.close();
+      if (currentWindow && !currentWindow.isDestroyed()) currentWindow.close();
     };
     const check = async () => {
       if (checking || settled) return;
       checking = true;
       try {
         const status = await inspectQzoneSession({ validate: true, account });
+        if (settled) return;
         if (status.authenticated) {
           const existingAccount = addAccount ? await findRegisteredAccountByUin(status.uin, account.id) : null;
+          if (settled) return;
           if (existingAccount) {
             const existingStatus = { ...status, accountId: existingAccount.id };
             await updateAccountFromStatus(existingAccount, existingStatus, { makeActive: true });
@@ -515,28 +533,37 @@ async function openQzoneLogin(parentWindow, { force = false, addAccount = false 
             await updateAccountFromStatus(account, status, { makeActive: true });
             finish(publicSessionStatus(status));
           }
-          if (loginWindow && !loginWindow.isDestroyed()) loginWindow.close();
+          if (currentWindow && !currentWindow.isDestroyed()) currentWindow.close();
         }
-      } catch {
+      } catch (error) {
+        if (error.code === "QZONE_ACCOUNT_MISMATCH") fail(error);
         // A transient cookie or validation failure should not close the login window.
       } finally {
         checking = false;
       }
     };
     timer = setInterval(check, 1200);
-    loginWindow.on("closed", () => finish({ authenticated: false, uin: "", nickname: "", avatarUrl: "", accountLabel: "", accountId: "", cancelled: true }));
-    loginWindow.webContents.on("did-navigate", check);
-    loginWindow.webContents.on("did-navigate-in-page", check);
-    loginWindow.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedUrl, isMainFrame) => {
+    currentWindow.on("closed", () => finish({ authenticated: false, uin: "", nickname: "", avatarUrl: "", accountLabel: "", accountId: "", cancelled: true }));
+    currentWindow.webContents.on("did-navigate", check);
+    currentWindow.webContents.on("did-navigate-in-page", check);
+    currentWindow.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedUrl, isMainFrame) => {
       if (!isMainFrame || errorCode === -3) return;
       fail(new Error(`QQ 登录页加载失败：${errorDescription || validatedUrl}`));
     });
+  }).then(async (status) => {
+    if (!status.authenticated) await clearQzoneCookies(account.id, account);
+    return status;
+  }, async (error) => {
+    await clearQzoneCookies(account.id, account).catch(() => undefined);
+    throw error;
   }).finally(() => {
     loginWindow = null;
     loginPromise = null;
   });
 
-  await loginWindow.loadURL(QZONE_HOME_URL).catch(() => undefined);
+  void currentWindow.loadURL(QZONE_HOME_URL).catch(() => {
+    if (!currentWindow.isDestroyed() && !currentWindow.webContents.isLoading()) currentWindow.close();
+  });
   return loginPromise;
 }
 

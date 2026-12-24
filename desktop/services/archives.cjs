@@ -1,8 +1,10 @@
+const { isPathInside } = require("../security.cjs");
+const { atomicWriteJson } = require("../storage.cjs");
 const { app, shell } = require("electron");
 const fs = require("node:fs/promises");
 const path = require("node:path");
-const { createHash, randomUUID } = require("node:crypto");
-const { ArchiveStore } = require("../archive/store.cjs");
+const { createHash } = require("node:crypto");
+const { ArchiveStore, readJson } = require("../archive/store.cjs");
 const { deleteQzoneAccount, getActiveQzoneAccountId, listQzoneAccounts, qzoneAvatarUrl, updateQzoneAccountProfile } = require("../qzone-session.cjs");
 const { toRendererArchiveEntry } = require("../archive/renderer-entry.cjs");
 const { readAppPreferences } = require("./preferences.cjs");
@@ -40,12 +42,8 @@ async function readArchiveIndex() {
   }
 }
 
-async function writeArchiveIndex(index) {
-  const target = archiveIndexPath();
-  const temporary = `${target}.${randomUUID()}.tmp`;
-  await fs.mkdir(path.dirname(target), { recursive: true });
-  await fs.writeFile(temporary, `${JSON.stringify(index, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-  await fs.rename(temporary, target);
+function writeArchiveIndex(index) {
+  return atomicWriteJson(archiveIndexPath(), index);
 }
 
 async function rememberLatestArchive(archiveRoot, profile, accountId) {
@@ -66,18 +64,24 @@ async function rememberLatestArchive(archiveRoot, profile, accountId) {
 async function assertArchiveRoot(archiveRoot) {
   const { knownBackupDirectories } = await readAppPreferences();
   const resolved = path.resolve(String(archiveRoot || ""));
-  const allowed = knownBackupDirectories.some((directory) => {
-    const allowedRoot = path.resolve(directory);
-    return resolved === allowedRoot || resolved.startsWith(`${allowedRoot}${path.sep}`);
+  const allowed = knownBackupDirectories.filter((directory) => isPathInside(resolved, directory));
+  if (!allowed.length) throw new Error("归档路径不在已授权的本地目录中");
+  const real = await fs.realpath(resolved).catch((error) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
   });
-  if (!allowed) throw new Error("归档路径不在已授权的本地目录中");
+  if (real) {
+    const roots = await Promise.all(allowed.map((directory) => fs.realpath(directory).catch(() => null)));
+    if (!roots.some((root) => root && isPathInside(real, root))) throw new Error("归档实际位置不在已授权的本地目录中");
+  }
   return resolved;
 }
 
-async function assertDeletableArchiveRoot(archiveRoot) {
+async function assertDeletableArchiveRoot(archiveRoot, ownerUin) {
   const resolved = await assertArchiveRoot(archiveRoot);
   const { knownBackupDirectories } = await readAppPreferences();
-  if (knownBackupDirectories.some((directory) => path.resolve(directory) === resolved)) {
+  if ((await fs.lstat(resolved)).isSymbolicLink()) throw new Error("安全检查未通过：不能删除链接目录");
+  if (knownBackupDirectories.some((directory) => isPathInside(directory, resolved))) {
     throw new Error("安全检查未通过：不能删除备份根目录");
   }
   let manifest;
@@ -86,16 +90,16 @@ async function assertDeletableArchiveRoot(archiveRoot) {
   } catch {
     throw new Error("安全检查未通过：目标不是可识别的空间备份档案");
   }
+  if (ownerUin && String(manifest?.source?.ownerUin) !== ownerUin) throw new Error("不能删除其他账号的档案");
   if (manifest?.source?.platform !== "qzone" || !manifest?.archiveId) {
     throw new Error("安全检查未通过：目标缺少有效的 QQ 空间归档标识");
   }
   return resolved;
 }
 
-async function readArchiveIdentity(archiveRoot, suppliedEntries) {
-  let manifest = null;
+async function readArchiveIdentity(archiveRoot, suppliedEntries, manifest) {
   try {
-    manifest = JSON.parse(await fs.readFile(path.join(archiveRoot, "manifest.json"), "utf8"));
+    manifest ??= JSON.parse(await fs.readFile(path.join(archiveRoot, "manifest.json"), "utf8"));
   } catch {
     return { uin: "", nickname: "", avatarUrl: "" };
   }
@@ -117,6 +121,15 @@ async function readArchiveIdentity(archiveRoot, suppliedEntries) {
   return { uin, nickname, avatarUrl: qzoneAvatarUrl(uin) };
 }
 
+async function readOwnedManifest(archiveRoot, ownerUin) {
+  const manifest = await readJson(path.join(archiveRoot, "manifest.json"));
+  if (manifest && (manifest.source?.platform !== "qzone"
+    || (ownerUin && String(ownerUin) !== String(manifest.source.ownerUin)))) {
+    throw new Error("账号与本地档案不匹配，请检查备份目录");
+  }
+  return manifest;
+}
+
 async function readLatestArchive(accountId, pageOptions = {}) {
   const index = await readArchiveIndex();
   const activeAccountId = String(accountId || await getActiveQzoneAccountId());
@@ -124,23 +137,18 @@ async function readLatestArchive(accountId, pageOptions = {}) {
   if (!accountIndex) return null;
   const archiveRoot = await assertArchiveRoot(accountIndex.archiveRoot);
   const archiveStore = new ArchiveStore(archiveRoot);
-  let manifest;
-  try {
-    manifest = JSON.parse(await fs.readFile(path.join(archiveRoot, "manifest.json"), "utf8"));
-  } catch (error) {
-    if (error?.code === "ENOENT") return null;
-    throw error;
-  }
+  const manifest = await readOwnedManifest(archiveRoot, accountIndex.uin);
+  if (!manifest) return null;
   const archivePage = await archiveStore.readEntriesPage({
     cursor: pageOptions?.cursor,
     limit: pageOptions?.limit,
     query: pageOptions?.query,
     type: pageOptions?.type,
   });
-  const archiveIdentity = await readArchiveIdentity(archiveRoot, archivePage.entries);
+  const archiveIdentity = await readArchiveIdentity(archiveRoot, archivePage.entries, manifest);
   const accountProfile = await updateQzoneAccountProfile(activeAccountId, {
     uin: archiveIdentity.uin || accountIndex.uin,
-    nickname: archiveIdentity.nickname || accountIndex.nickname,
+    nickname: accountIndex.nickname || archiveIdentity.nickname,
   }).catch(() => ({
     uin: archiveIdentity.uin || String(accountIndex.uin || ""),
     nickname: archiveIdentity.nickname || String(accountIndex.nickname || ""),
@@ -173,6 +181,7 @@ async function repairLatestArchive(accountId) {
   const accountIndex = index.byAccount[activeAccountId];
   if (!accountIndex) throw new Error("当前账号还没有本地档案");
   const archiveRoot = await assertArchiveRoot(accountIndex.archiveRoot);
+  if (!await readOwnedManifest(archiveRoot, accountIndex.uin)) throw new Error("档案清单不存在");
   return new ArchiveStore(archiveRoot).repairIntegrity();
 }
 
@@ -182,7 +191,7 @@ async function listAccountsWithArchives() {
   const accounts = await Promise.all(state.accounts.map(async (account) => {
     const archive = index.byAccount[account.id];
     let identity = { uin: "", nickname: "", avatarUrl: "" };
-    if (archive?.archiveRoot) {
+    if (archive?.archiveRoot && (!(account.uin || archive.uin) || !(account.nickname || archive.nickname))) {
       try {
         identity = await readArchiveIdentity(await assertArchiveRoot(archive.archiveRoot));
       } catch {
@@ -224,9 +233,9 @@ async function deleteAccountData(accountId) {
       else throw new Error(`无法读取本地档案：${error?.message || error}`);
     }
     if (archiveExists) {
-      const deletableRoot = await assertDeletableArchiveRoot(archiveRoot);
+      const deletableRoot = await assertDeletableArchiveRoot(archiveRoot, account.uin || archive.uin);
       const sharedReference = Object.entries(index.byAccount)
-        .some(([otherId, item]) => otherId !== id && path.resolve(String(item?.archiveRoot || "")) === deletableRoot);
+        .some(([otherId, item]) => otherId !== id && item?.archiveRoot && isPathInside(item.archiveRoot, deletableRoot));
       if (sharedReference) throw new Error("这个档案同时关联了其他账号，已停止删除");
       try {
         await shell.trashItem(deletableRoot);
@@ -246,4 +255,4 @@ async function deleteAccountData(accountId) {
   };
 }
 
-module.exports = { defaultArchiveRoot, archiveIndexPath, readArchiveIndex, writeArchiveIndex, rememberLatestArchive, assertArchiveRoot, assertDeletableArchiveRoot, readArchiveIdentity, readLatestArchive, repairLatestArchive, listAccountsWithArchives, deleteAccountData };
+module.exports = { readOwnedManifest, defaultArchiveRoot, archiveIndexPath, readArchiveIndex, writeArchiveIndex, rememberLatestArchive, assertArchiveRoot, assertDeletableArchiveRoot, readArchiveIdentity, readLatestArchive, repairLatestArchive, listAccountsWithArchives, deleteAccountData };

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { loadSavedArchive, rememberDemoArchive } from "../domain/demoArchive.js";
 import { readableError } from "../lib/presentation.js";
 import { demoArchive } from "../mockArchive.js";
@@ -24,30 +24,31 @@ function useAppController() {
     });
   }, []);
 
-  const refreshAccounts = async () => {
-    if (!window.desktop?.qzone?.listAccounts) return accountState;
-    const next = await window.desktop.qzone.listAccounts();
-    setAccountState(next);
-    if (window.desktop?.qzone?.readArchive) {
-      const archive = await window.desktop.qzone.readArchive();
-      setArchiveData(archive || null);
+  const archiveRequest = useRef(0);
+  const loadActiveArchive = async (generation = ++archiveRequest.current, preserveDemo = false) => {
+    const archive = await window.desktop?.qzone?.readArchive?.();
+    if (generation !== archiveRequest.current) return;
+    setArchiveData((current) => archive || (preserveDemo && current?.isDemo ? current : null));
+  };
+
+  const refreshAccounts = async ({ preserveDemo = false } = {}) => {
+    if (!window.desktop?.qzone?.listAccounts) return;
+    const generation = ++archiveRequest.current;
+    try {
+      const next = await window.desktop.qzone.listAccounts();
+      if (generation !== archiveRequest.current) return;
+      setAccountState(next);
+      await loadActiveArchive(generation, preserveDemo);
+    } catch (error) {
+      if (generation !== archiveRequest.current) return;
+      setWindowNotice(readableError(error));
+      window.setTimeout(() => setWindowNotice(""), 3500);
     }
-    return next;
   };
 
   useEffect(() => {
-    if (!window.desktop?.qzone?.readArchive) return undefined;
-    let active = true;
-    Promise.resolve(window.desktop.qzone.listAccounts?.())
-      .then((accounts) => {
-        if (active && accounts) setAccountState(accounts);
-        return window.desktop.qzone.readArchive();
-      })
-      .then((archive) => {
-        if (active && archive) setArchiveData(archive);
-      })
-      .catch(() => undefined);
-    return () => { active = false; };
+    void refreshAccounts({ preserveDemo: true });
+    return () => { archiveRequest.current += 1; };
   }, []);
 
   useEffect(() => {
@@ -62,10 +63,10 @@ function useAppController() {
     };
   }, []);
 
-  const loadActiveArchive = async () => {
-    const archive = await window.desktop?.qzone?.readArchive?.();
-    setArchiveData(archive || null);
-    return archive;
+  const applyAccountChange = async (next) => {
+    if (next.activeAccountId !== accountState.activeAccountId) setArchiveData(null);
+    setAccountState({ activeAccountId: next.activeAccountId, accounts: next.accounts });
+    await loadActiveArchive();
   };
 
   const handleRepairArchive = async () => {
@@ -100,8 +101,7 @@ function useAppController() {
     setAccountBusy(true);
     try {
       const next = await window.desktop.qzone.switchAccount(accountId);
-      setAccountState({ activeAccountId: next.activeAccountId, accounts: next.accounts });
-      await loadActiveArchive();
+      await applyAccountChange(next);
       setWindowNotice(next.sessionStatus?.authenticated ? `已切换到 ${next.sessionStatus.accountLabel}` : "已切换账号；备份前需要重新扫码");
     } catch (error) {
       setWindowNotice(readableError(error));
@@ -122,9 +122,8 @@ function useAppController() {
     setAccountBusy(true);
     try {
       const next = await window.desktop.qzone.addAccount();
-      setAccountState({ activeAccountId: next.activeAccountId, accounts: next.accounts });
       if (next.sessionStatus?.authenticated) {
-        await loadActiveArchive();
+        await applyAccountChange(next);
         setWindowNotice(`已添加并切换到 ${next.sessionStatus.accountLabel}`);
       }
     } catch (error) {
@@ -146,8 +145,7 @@ function useAppController() {
     setAccountBusy(true);
     try {
       const next = await window.desktop.qzone.deleteAccount(accountId);
-      setAccountState({ activeAccountId: next.activeAccountId, accounts: next.accounts });
-      await loadActiveArchive();
+      await applyAccountChange(next);
       setWindowNotice(next.movedToTrash ? `${next.deletedAccountLabel} 的本地档案已移入回收站` : `${next.deletedAccountLabel} 的账号数据已删除`);
       return true;
     } catch (error) {
@@ -164,6 +162,7 @@ function useAppController() {
     const nextArchive = collectedArchive?.entries
       ? collectedArchive
       : { ...demoArchive, lastBackupAt: new Date().toISOString() };
+    archiveRequest.current += 1;
     setArchiveData(nextArchive);
     if (nextArchive.isDemo) rememberDemoArchive(nextArchive);
     setDialogMethod(null);
@@ -171,6 +170,7 @@ function useAppController() {
   };
   const completeDemoImport = () => {
     const nextArchive = { ...demoArchive, lastBackupAt: new Date().toISOString() };
+    archiveRequest.current += 1;
     setArchiveData(nextArchive);
     rememberDemoArchive(nextArchive);
     setDemoDialogOpen(false);

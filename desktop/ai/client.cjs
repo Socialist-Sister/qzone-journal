@@ -23,6 +23,7 @@ async function requestChatCompletion(config, messages, options = {}) {
     if (disableThinking) body.thinking = { type: "disabled" };
     const response = await fetch(endpoint, {
       method: "POST",
+      redirect: "error",
       headers: { "content-type": "application/json", authorization: `Bearer ${config.apiKey}` },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(120000),

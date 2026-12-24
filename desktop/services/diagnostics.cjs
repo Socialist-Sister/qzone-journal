@@ -1,7 +1,9 @@
+const { atomicWriteJson } = require("../storage.cjs");
+const { publicCollectionPerformance } = require("../contracts/collection-performance.cjs");
 const { app, dialog } = require("electron");
 const fs = require("node:fs/promises");
 const path = require("node:path");
-const { createHash, randomUUID } = require("node:crypto");
+const { createHash } = require("node:crypto");
 const { ArchiveStore } = require("../archive/store.cjs");
 const { listQzoneAccounts } = require("../qzone-session.cjs");
 const { readAiConfig, normalizeStoredConfig } = require("../ai/config.cjs");
@@ -41,7 +43,8 @@ async function buildDiagnosticBundle() {
       summary.readable = true;
       summary.schemaVersion = Number(manifest.schemaVersion) || null;
       summary.collection = {
-        status: String(manifest.collection?.status || "unknown").slice(0, 40),
+        status: ["preparing", "migrating_parser", "partial", "complete", "ready_for_collection"].includes(manifest.collection?.status)
+          ? manifest.collection.status : "unknown",
         parserVersion: Number(manifest.collection?.parserVersion) || null,
         counts: diagnosticCounts(manifest.collection?.counts),
         lastRunMode: ["full", "incremental"].includes(manifest.collection?.lastRun?.mode) ? manifest.collection.lastRun.mode : null,
@@ -51,6 +54,9 @@ async function buildDiagnosticBundle() {
           skipped: Math.max(0, Number(manifest.collection.lastRun.changes.skipped) || 0),
         } : null,
       };
+      const performance = await fs.readFile(path.join(archiveRoot, "diagnostics", "collection-performance.json"), "utf8")
+        .then((text) => JSON.parse(text)).catch(() => null);
+      summary.performance = publicCollectionPerformance(performance);
       summary.integrity = {
         corruptEntries: integrity.corruptEntries.length,
         missingMedia: integrity.missingMedia.length,
@@ -106,11 +112,8 @@ async function exportDiagnosticBundle(owner) {
   });
   if (result.canceled || !result.filePath) return { exported: false };
   const target = path.resolve(result.filePath);
-  const temporary = `${target}.${randomUUID()}.tmp`;
   const bundle = await buildDiagnosticBundle();
-  await fs.mkdir(path.dirname(target), { recursive: true });
-  await fs.writeFile(temporary, `${JSON.stringify(bundle, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-  await fs.rename(temporary, target);
+  await atomicWriteJson(target, bundle);
   return { exported: true, fileName: path.basename(target), archiveCount: bundle.archives.length };
 }
 

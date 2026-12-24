@@ -67,3 +67,27 @@ test("collector events expose only bounded counters and never trust worker paths
   assert.equal(publicCollectorEvent(null).type, "error");
   assert.equal(publicCollectorEvent({ type: "progress", mode: "partial" }).mode, undefined);
 });
+
+
+test("performance diagnostics export only finite whitelisted timings", () => {
+  const { publicCollectionPerformance } = require("../desktop/contracts/collection-performance.cjs");
+  const result = publicCollectionPerformance({ totalMs: 123, likesMs: Infinity, downloadedBytes: -1, cookie: "secret", text: "private", archivePath: "private" });
+  assert.equal(result.totalMs, 123);
+  assert.equal(result.likesMs, 0);
+  assert.equal(result.downloadedBytes, 0);
+  assert.equal(Object.keys(result).length, 8);
+  assert.equal(JSON.stringify(result).includes("private"), false);
+  assert.equal(publicCollectionPerformance(null), null);
+});
+
+test("AI context drops profile identifiers and normalizes legacy mentions", () => {
+  const { compactArchive } = require("../desktop/ai/context.cjs");
+  const token = "@{uin:987654321,nick:小周,who:1}";
+  const archive = compactArchive({ profileName: "QQ 12345678的空间", entries: [{
+    id: "12345678_abc", title: token, text: token, location: token,
+    comments: [{ authorName: token, text: token }], likeCount: 6, likes: ["private-name"],
+  }] });
+  assert.doesNotMatch(JSON.stringify(archive), /12345678|987654321|private-name|uin:/);
+  assert.equal(archive.entries[0].title, "@小周");
+  assert.equal(archive.entries[0].likeCount, 6);
+});

@@ -1,3 +1,4 @@
+const { remainingPageDelay } = require("./scheduling.cjs");
 const { net } = require("electron");
 const { enrichFeeds3Cursor, isAuthenticationFailure, normalizeMediaUrl, parseFeeds3Page, parseLikeListPage, parseMoodListPage } = require("./qzone-parser.cjs");
 
@@ -110,6 +111,7 @@ async function fetchLikeListPageOnce({ uin, tid, gTk, beginUin = "0", count = LI
   const fetchRequest = dependencies.fetch || net.fetch;
   let lastError;
   for (const endpoint of LIKE_LIST_URLS) {
+    const requestStartedAt = (dependencies.now || Date.now)();
     const url = buildLikeListUrl({ uin, tid, gTk, beginUin, count, endpoint });
     try {
       const response = await fetchRequest(url, {
@@ -140,6 +142,7 @@ async function fetchLikeListPageOnce({ uin, tid, gTk, beginUin = "0", count = LI
       const page = parseLikeListPage(body, { count });
       return {
         ...page,
+        requestStartedAt,
         diagnostic: {
           httpStatus: response.status,
           finalHost: (() => { try { return new URL(response.url || url).hostname; } catch { return ""; } })(),
@@ -162,10 +165,13 @@ async function fetchLikeList({ uin, tid, gTk, signal }, dependencies = {}) {
   const delay = dependencies.delay || abortableDelay;
   const people = new Map();
   let beginUin = "0";
+  const seenCursors = new Set([beginUin]);
   let total = 0;
   const diagnostics = [];
   let partial = false;
   let partialCode = "";
+  const now = dependencies.now || Date.now;
+  let lastRequestStartedAt = now();
   for (let pageNumber = 1; pageNumber <= 50; pageNumber += 1) {
     let page;
     try { page = await fetchLikeListPageOnce({ uin, tid, gTk, beginUin, signal }, dependencies); }
@@ -175,6 +181,7 @@ async function fetchLikeList({ uin, tid, gTk, signal }, dependencies = {}) {
       partialCode = String(error?.code || "QZONE_INTERACTION_UNAVAILABLE");
       break;
     }
+    lastRequestStartedAt = page.requestStartedAt;
     diagnostics.push({ pageNumber, ...page.diagnostic });
     for (const person of page.likes) {
       const key = person.uin || `name:${person.name}`;
@@ -182,15 +189,17 @@ async function fetchLikeList({ uin, tid, gTk, signal }, dependencies = {}) {
     }
     total = Math.max(total, Number(page.total) || 0, people.size);
     if (!page.hasMore) break;
-    if (!page.nextCursor || page.nextCursor === beginUin || pageNumber === 50) {
+    if (!page.nextCursor || seenCursors.has(page.nextCursor) || pageNumber === 50) {
       partial = true;
       partialCode = "QZONE_INTERACTION_PAGE_LIMIT";
       break;
     }
     beginUin = page.nextCursor;
-    await delay(900 + Math.floor(Math.random() * 400), signal);
+    seenCursors.add(beginUin);
+    const waitMs = remainingPageDelay(900 + Math.floor(Math.random() * 400), now() - lastRequestStartedAt);
+    if (waitMs) await delay(waitMs, signal);
   }
-  return { likes: [...people.values()].slice(0, 3000), total, diagnostics, partial, partialCode };
+  return { likes: [...people.values()].slice(0, 3000), total, diagnostics, partial, partialCode, lastRequestStartedAt };
 }
 
 async function fetchMoodPageOnce({ uin, gTk, cursor = "", count = FEEDS3_PAGE_SIZE, signal, scope = 1 }, dependencies = {}) {
@@ -327,11 +336,12 @@ async function fetchMoodCategoryPageOnce({ uin, gTk, cursor = "", count = MOOD_P
 }
 
 async function fetchMoodPage(options, dependencies = {}) {
-  if (options.adapter === "feeds3_personal") {
-    return fetchMoodPageOnce({ ...options, scope: 1 }, dependencies);
-  }
+  const personal = options.adapter === "feeds3_personal";
+  const fetchPage = (request) => personal
+    ? fetchMoodPageOnce({ ...request, scope: 1 }, dependencies)
+    : fetchMoodCategoryPageOnce(request, dependencies);
   try {
-    return await fetchMoodCategoryPageOnce(options, dependencies);
+    return await fetchPage(options);
   } catch (error) {
     const canResetStaleCursor = Boolean(
       options.resetStaleCursor
@@ -339,7 +349,7 @@ async function fetchMoodPage(options, dependencies = {}) {
       && isAuthenticationFailure(error?.code),
     );
     if (canResetStaleCursor) {
-      const restarted = await fetchMoodCategoryPageOnce({ ...options, cursor: "", resetStaleCursor: false }, dependencies);
+      const restarted = await fetchPage({ ...options, cursor: "", resetStaleCursor: false });
       restarted.resumeCursorReset = true;
       restarted.diagnostic = {
         ...(restarted.diagnostic || {}),
@@ -348,7 +358,7 @@ async function fetchMoodPage(options, dependencies = {}) {
       };
       return restarted;
     }
-    if (error?.code !== "QZONE_MOOD_RATE_LIMITED" || options.cursor) throw error;
+    if (personal || error?.code !== "QZONE_MOOD_RATE_LIMITED" || options.cursor) throw error;
     const fallback = await fetchMoodPageOnce({ ...options, cursor: "", scope: 1 }, dependencies);
     fallback.diagnostic = {
       ...(fallback.diagnostic || {}),

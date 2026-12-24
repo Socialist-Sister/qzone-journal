@@ -55,6 +55,27 @@ app.whenReady().then(async () => {
     });
   })()`);
 
+  const checks = await window.webContents.executeJavaScript('(' + (async () => {
+    const [provider] = (await window.desktop.ai.getConfig()).providers;
+    const draft = { ...provider, baseUrl: "https://other.invalid/v1", apiKey: "" };
+    const selection = { providerId: provider.id, model: provider.models[0] };
+    const attempts = [
+      () => window.desktop.ai.updateProvider(draft),
+      () => window.desktop.ai.detectModels({ providerId: provider.id, draft }),
+      () => window.desktop.ai.testConnection({ selection, draft }),
+      () => window.desktop.ai.generateReview({ selection, archive: { id: "stale" } }),
+    ];
+    const errors = [];
+    for (const attempt of attempts) {
+      try { await attempt(); } catch (error) { errors.push(error.message); }
+    }
+    const updated = await window.desktop.ai.updateProvider({ ...provider, apiKey: "", baseUrl: provider.baseUrl + "/" });
+    return { errors, url: updated.providers[0].baseUrl };
+  }).toString() + ')()');
+  assert.equal(checks.errors.length, 4);
+  assert.equal(checks.url, "https://api.deepseek.com/v1");
+  for (const message of checks.errors.slice(0, 3)) assert.match(message, /重新填写/);
+  assert.match(checks.errors[3], /档案已切换/);
   assert.equal(result.review.headline, "兼容重试成功");
   assert.equal(requests.length, 2);
   assert.deepEqual(requests[0].response_format, { type: "json_object" });

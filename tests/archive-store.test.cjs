@@ -267,6 +267,10 @@ test("parser migration keeps legacy entries visible until collection starts and 
   const transaction = await store.beginParserMigration({ jobId: "new-job" });
   assert.equal((await store.readEntries()).length, 0);
   await store.writeEntry({ sourceId: "legacy-post", type: "post", createdAt: "2026-08-28T00:00:00.000Z", text: "新解析正文" });
+  const corrupt = { ...transaction, quarantineRelativePath: "../unexpected" };
+  await assert.rejects(() => store.rollbackParserMigration(corrupt), /迁移记录无效/);
+  await assert.rejects(() => store.mergeParserMigrationPrevious(corrupt), /迁移记录无效/);
+  assert.equal((await store.readEntries())[0].text, "新解析正文");
   const restored = await store.rollbackParserMigration(transaction);
   const entries = await store.readEntries();
   const restoredManifest = await readJson(manifestPath);
@@ -404,4 +408,61 @@ test("tampered index record paths are rebuilt from archive-local entries", async
   await atomicWriteJson(store.entryIndexPath(), index);
   const page = await new ArchiveStore(store.rootPath).readEntriesPage();
   assert.deepEqual(page.entries.map(entry => entry.sourceId), ["safe"]);
+});
+
+test("old, damaged and incomplete indexes rebuild locally and include comment matches beyond the index prefix", async (context) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "qzone-reindex-"));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const store = new ArchiveStore(root);
+  await store.initialize({ ownerUin: "12345678" });
+  await store.writeEntry({ sourceId: "long", text: "文".repeat(25000), comments: [{ authorName: "小夏", text: "独特尾部" }] });
+  await store.writeEntry({ sourceId: "short", createdAt: "2025-03-02", comments: [{ authorName: "小夏", text: "含有 @{uin:987654321,nick:小满,who:1}" }] });
+  await store.flushIndexes();
+  const index = await readJson(store.entryIndexPath());
+  for (const damaged of ["{", JSON.stringify({ ...index, version: 2 }), JSON.stringify({ ...index, totals: {} })]) {
+    await fs.writeFile(store.entryIndexPath(), damaged);
+    const reader = new ArchiveStore(root);
+    const page = await reader.readEntriesPage({ query: "小夏", limit: 1 });
+    assert.equal(page.page.total, 2);
+    assert.equal(page.range.firstYear, 2025);
+    assert.equal((await reader.readEntriesPage({ query: "独特尾部" })).entries[0].sourceId, "long");
+    assert.equal((await reader.readEntriesPage({ query: "@小满" })).page.total, 1);
+    assert.equal((await reader.readEntriesPage({ query: "987654321" })).page.total, 0);
+  }
+  await assert.rejects(store.initialize({ ownerUin: "87654321" }), /所有者/);
+  assert.equal((await readJson(store.manifestPath)).source.ownerUin, "12345678");
+});
+
+test("unselected details stay out of a fresh archive and partial comments can increase coverage", async (context) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "qzone-interactions-"));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const store = new ArchiveStore(root);
+  await store.initialize({ ownerUin: "12345678" });
+  const item = { sourceId: "a", comments: [{ text: "可见回复" }], likes: [{ name: "用户" }], metrics: { commentCount: 3, likeCount: 1 } };
+  const options = { includeComments: false, includeLikes: false };
+  const first = await store.inspectEntry(item, options);
+  assert.equal(first.entry.likes.length + first.entry.comments.length, 0);
+  assert.equal(first.entry.metrics.likeCount, 1);
+  await store.writeEntry(first.entry);
+  const partial = await store.inspectEntry(item, { ...options, partialComments: true });
+  assert.equal(partial.entry.comments[0].text, "可见回复");
+  assert.equal(partial.entry.metrics.commentCount, 3);
+});
+
+test("incremental backup rechecks short media and never treats the manifest as media", async (context) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "qzone-short-media-"));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const store = new ArchiveStore(root);
+  const options = sanitizeCollectionOptions({ items: ["posts"] });
+  await store.initialize({ ownerUin: "12345678", jobId: "short", options });
+  const localPath = "media/files/photo.jpg";
+  const photo = path.join(root, localPath);
+  await fs.writeFile(photo, "abcd");
+  const entry = { sourceId: "short", type: "post", createdAt: "2025-01-01T00:00:00Z",
+    media: [{ sourceUrl: "https://example.invalid/photo.jpg", localPath, size: 4 }] };
+  await store.writeEntry(entry);
+  assert.equal((await store.inspectEntry(entry, options)).change, "skipped");
+  await fs.truncate(photo, 1);
+  assert.equal((await store.inspectEntry(entry, options)).change, "updated");
+  assert.equal(await store.safeStoredMediaPath("manifest.json"), null);
 });

@@ -31,8 +31,10 @@ function parseJsonp(text) {
 
 function decodeHtmlEntities(value) {
   return String(value || "")
-    .replace(/&#(\d+);/g, (_match, code) => String.fromCodePoint(Number(code)))
-    .replace(/&#x([0-9a-f]+);/gi, (_match, code) => String.fromCodePoint(parseInt(code, 16)))
+    .replace(/&#(x[0-9a-f]+|\d+);/gi, (match, digits) => {
+      const code = /^x/i.test(digits) ? parseInt(digits.slice(1), 16) : Number(digits);
+      return code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff) ? String.fromCodePoint(code) : match;
+    })
     .replace(/&nbsp;/gi, " ")
     .replace(/&quot;/gi, '"')
     .replace(/&#39;|&apos;/gi, "'")
@@ -312,7 +314,7 @@ function parseLikeListPage(text, { count = 60 } = {}) {
   return {
     likes: [...people.values()],
     total: Math.max(people.size, totalResult.count),
-    hasMore: Boolean(hasMore && nextCursor),
+    hasMore,
     nextCursor,
   };
 }
@@ -396,7 +398,7 @@ function parseMoodListPage(text, ownerUin, { offset = 0, count = 20 } = {}) {
     statusCount: rawItems.length,
     eligibleCount: entries.length,
     appidCounts: { 311: rawItems.length },
-    hasMore: Boolean(hasMore && rawItems.length > 0),
+    hasMore,
     cursor: hasMore && rawItems.length > 0 ? String(nextOffset) : "",
     pageNumber: Math.floor(Math.max(0, Number(offset) || 0) / Math.max(1, Number(count) || 20)) + 1,
     total,

@@ -1,3 +1,5 @@
+const { atomicWrite } = require("../storage.cjs");
+const { archiveSearchText } = require("./search.cjs");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const {
@@ -69,17 +71,12 @@ function safeHttpsLinks(links) {
   }).slice(0, 20);
 }
 
+const dateFormatter = new Intl.DateTimeFormat("zh-CN", {
+  year: "numeric", month: "long", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false,
+});
 function exportDate(value) {
   const parsed = new Date(String(value || ""));
-  if (Number.isNaN(parsed.valueOf())) return "时间未知";
-  return new Intl.DateTimeFormat("zh-CN", {
-    year: "numeric",
-    month: "long",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  }).format(parsed);
+  return Number.isNaN(parsed.valueOf()) ? "时间未知" : dateFormatter.format(parsed);
 }
 
 function filterEntries(entries, options) {
@@ -95,12 +92,7 @@ function filterEntries(entries, options) {
       if (from !== null && createdAt < from) return false;
       if (to !== null && createdAt > to) return false;
       if (!keyword) return true;
-      const haystack = [entry.title, entry.text, entry.location, ...safeHttpsLinks(entry.links).map((link) => link.label),
-        ...(entry.comments || []).map((comment) => `${comment.authorName || comment.name || ""} ${comment.text || ""}`)]
-        .map((value) => safeText(value, 200000))
-        .join(" ")
-        .toLocaleLowerCase("zh-CN");
-      return haystack.includes(keyword);
+      return archiveSearchText(entry).includes(keyword);
     })
     .sort((left, right) => String(right.createdAt || "").localeCompare(String(left.createdAt || "")));
 }
@@ -132,7 +124,7 @@ function createAnonymizer(ownerNickname, enabled) {
   };
   const anonymizeText = (value) => {
     let text = safeText(value);
-    if (!enabled) return text;
+    if (!enabled || !text.includes("@")) return text;
 
     // Protect complete names already known for this post. QQ nicknames often
     // contain brackets, dots or symbols that a generic @ parser would split.
@@ -264,63 +256,83 @@ function mimeFromPath(filePath, fallback = "application/octet-stream") {
 
 async function defaultMediaResolver(archiveRoot, media) {
   if (!media?.localPath) return null;
+  if (path.isAbsolute(String(media.localPath))) return null;
   const target = path.resolve(archiveRoot, ...String(media.localPath).split("/"));
   if (!target.startsWith(`${path.resolve(archiveRoot)}${path.sep}`)) return null;
-  const stat = await fs.stat(target).catch(() => null);
-  if (!stat?.isFile() || stat.size > MAX_SINGLE_MEDIA_BYTES) return null;
+  const [root, actual, stat] = await Promise.all([fs.realpath(archiveRoot), fs.realpath(target), fs.stat(target)]).catch(() => []);
+  if (!stat?.isFile() || !stat.size || stat.size > MAX_SINGLE_MEDIA_BYTES ||
+      !actual.startsWith(path.join(root, "media") + path.sep)) return null;
   return { data: await fs.readFile(target), mime: String(media.contentType || mimeFromPath(target)), width: 0, height: 0 };
 }
 
-async function resolveEntryMedia(model, archiveRoot, mediaResolver = defaultMediaResolver, onProgress = () => undefined) {
-  if (model.options.media === "omit") {
-    onProgress({ completed: 0, total: 0 });
-    return model.entries.map(() => []);
-  }
-  const total = model.entries.reduce((sum, entry) => sum + entry.media.length, 0);
-  if (!total) onProgress({ completed: 0, total: 0 });
+async function* resolveMedia({ model, archiveRoot, mediaResolver = defaultMediaResolver, onMediaProgress }) {
+  const omit = model.options.media === "omit";
+  const total = omit ? 0 : model.entries.reduce((sum, entry) => sum + entry.media.length, 0);
   let completed = 0;
-  const resolved = [];
+  model.counts.media = 0;
+  if (!total) onMediaProgress?.({ completed, total });
   for (const entry of model.entries) {
-    const entryMedia = [];
-    for (const media of entry.media) {
-      let item = null;
-      try {
-        item = await mediaResolver(archiveRoot, media, model.options.media);
-      } catch {
-        item = null;
+    const images = [];
+    for (const media of omit ? [] : entry.media) {
+      const item = await mediaResolver(archiveRoot, media, model.options.media);
+      if (item?.data?.length) {
+        images.push({ ...item, videoPoster: Boolean(media.videoPoster) });
+        model.counts.media += 1;
       }
-      if (item?.data?.length) entryMedia.push({ ...item, videoPoster: Boolean(media.videoPoster) });
       completed += 1;
-      onProgress({ completed, total });
+      onMediaProgress?.({ completed, total });
     }
-    resolved.push(entryMedia);
+    yield { entry, images };
   }
-  model.counts.media = resolved.reduce((total, items) => total + items.length, 0);
-  return resolved;
 }
 
 function plainDocumentText(value) {
   return String(value || "").replace(/\[em\]e(\d{1,8})\[\/em\]/gi, (_match, code) => qzoneEmotionLabel(code));
 }
 
-async function renderHtmlExport({ model, archiveRoot, mediaResolver, onMediaProgress }) {
-  const mediaByEntry = await resolveEntryMedia(model, archiveRoot, mediaResolver, onMediaProgress);
-  const cards = model.entries.map((entry, entryIndex) => {
-    const images = mediaByEntry[entryIndex].map((image, imageIndex) => (
-      `<img src="data:${escapeHtml(image.mime)};base64,${image.data.toString("base64")}" alt="配图 ${imageIndex + 1}">`
-    )).join("");
-    const links = entry.links.length ? `<div class="links">${entry.links.map((link) => `<a href="${escapeHtml(link.url)}">${escapeHtml(link.label)}</a>`).join("")}</div>` : "";
-    const likes = model.options.includeLikes ? `<section class="interaction"><strong>${entry.likeCount} 人点赞</strong>${entry.likes.length ? `<p>${entry.likes.map(escapeHtml).join("、")}</p>` : "<p>没有保存可见点赞者名单。</p>"}</section>` : "";
-    const comments = model.options.includeComments ? `<section class="interaction"><strong>评论 ${entry.commentCount}</strong>${entry.comments.length ? entry.comments.map((comment) => `<p><b>${escapeHtml(comment.authorName)}</b>：${htmlText(comment.text)}</p>`).join("") : "<p>没有保存可见评论正文。</p>"}</section>` : "";
-    const posterCount = mediaByEntry[entryIndex].filter((image) => image.videoPoster).length;
-    const videoNote = entry.videoCount ? `<p class="video-note">视频 ${entry.videoCount} 个${model.options.media === "omit" ? "（已选择不包含媒体）" : posterCount ? `（已导出 ${posterCount} 张视频封面，未嵌入原视频）` : "（未取得可导出的封面）"}</p>` : "";
-    return `<article class="entry"><header><span>${entry.type === "post" ? "说说" : entry.type === "journal" ? "日志" : "相册"}</span><time>${escapeHtml(entry.date)}</time></header>${entry.title ? `<h2>${htmlText(entry.title)}</h2>` : ""}<div class="body">${htmlText(entry.text) || "<i>（无文字）</i>"}</div>${entry.location ? `<p class="location">地点：${htmlText(entry.location)}</p>` : ""}${links}${images ? `<div class="media">${images}</div>` : ""}${videoNote}${likes}${comments}</article>`;
-  }).join("\n");
+function htmlCard(model, entry, media) {
+  const images = media.map((image, imageIndex) => (
+    `<img src="data:${escapeHtml(image.mime)};base64,${image.data.toString("base64")}" alt="配图 ${imageIndex + 1}">`
+  )).join("");
+  const links = entry.links.length ? `<div class="links">${entry.links.map((link) => `<a href="${escapeHtml(link.url)}">${escapeHtml(link.label)}</a>`).join("")}</div>` : "";
+  const likes = model.options.includeLikes ? `<section class="interaction"><strong>${entry.likeCount} 人点赞</strong>${entry.likes.length ? `<p>${entry.likes.map(escapeHtml).join("、")}</p>` : "<p>没有保存可见点赞者名单。</p>"}</section>` : "";
+  const comments = model.options.includeComments ? `<section class="interaction"><strong>评论 ${entry.commentCount}</strong>${entry.comments.length ? entry.comments.map((comment) => `<p><b>${escapeHtml(comment.authorName)}</b>：${htmlText(comment.text)}</p>`).join("") : "<p>没有保存可见评论正文。</p>"}</section>` : "";
+  const posterCount = media.filter((image) => image.videoPoster).length;
+  const videoNote = entry.videoCount ? `<p class="video-note">视频 ${entry.videoCount} 个${model.options.media === "omit" ? "（已选择不包含媒体）" : posterCount ? `（已导出 ${posterCount} 张视频封面，未嵌入原视频）` : "（未取得可导出的封面）"}</p>` : "";
+  return `<article class="entry"><header><span>${entry.type === "post" ? "说说" : entry.type === "journal" ? "日志" : "相册"}</span><time>${escapeHtml(entry.date)}</time></header>${entry.title ? `<h2>${htmlText(entry.title)}</h2>` : ""}<div class="body">${htmlText(entry.text) || "<i>（无文字）</i>"}</div>${entry.location ? `<p class="location">地点：${htmlText(entry.location)}</p>` : ""}${links}${images ? `<div class="media">${images}</div>` : ""}${videoNote}${likes}${comments}</article>`;
+}
+
+function htmlHeader(model) {
   return `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline';"><title>${escapeHtml(model.title)}</title>
 <style>
 @page{size:A4;margin:16mm 15mm 18mm}*{box-sizing:border-box}body{margin:0;color:#25282c;background:#f8f5ee;font-family:"Microsoft YaHei","PingFang SC",sans-serif;line-height:1.7}.cover,.entry{width:min(780px,calc(100% - 32px));margin:24px auto;padding:28px 34px;border:1px solid #e4ded2;border-radius:12px;background:#fffdf8;box-shadow:0 10px 26px rgba(77,67,49,.06)}.cover{padding:44px 38px}.kicker,header span{color:#3978c7;font-weight:700}.cover h1{margin:10px 0 8px;font:700 34px/1.25 "STZhongsong","SimSun",serif}.cover p{margin:4px 0;color:#757a80;font-size:13px}.privacy{margin-top:22px;padding-top:14px;border-top:1px solid #e8e2d8}header{display:flex;justify-content:space-between;gap:16px;color:#8a8d90;font-size:12px}.entry h2{margin:13px 0 8px;font-size:21px}.body{margin-top:14px;font:400 17px/1.9 "STZhongsong","SimSun",serif;overflow-wrap:anywhere}.body i{color:#999;font-style:normal}.location,.links a{font-size:12px}.location{color:#757a80}.links{display:flex;flex-wrap:wrap;gap:7px;margin-top:12px}.links a{padding:5px 9px;border-radius:6px;color:#356da9;background:#edf4fb;text-decoration:none}.media{margin-top:16px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.media img{display:block;width:100%;max-height:480px;object-fit:contain;border-radius:7px;background:#f2efe8}.video-note{margin:9px 0 0;color:#737a80;font-size:12px}.interaction{margin-top:18px;padding-top:13px;border-top:1px solid #e8e2d8}.interaction strong{font-size:13px}.interaction p{margin:7px 0 0;color:#666c72;font-size:12px;overflow-wrap:anywhere}.interaction b{color:#506d91}.qq-emotion-text{display:inline-block;padding:0 4px;border-radius:4px;color:#7c6848;background:#f1eadc;font-size:.78em}@media print{body{background:#fff}.cover,.entry{width:100%;margin:0 0 8mm;padding:0 0 7mm;border:0;border-bottom:1px solid #ddd;border-radius:0;box-shadow:none;break-inside:auto}.cover{break-after:page}.media img{break-inside:avoid}.interaction{break-inside:avoid}}
-</style></head><body><section class="cover"><span class="kicker">QQ 空间本地档案</span><h1>${escapeHtml(model.title)}</h1><p>${model.counts.entries} 条内容 · ${model.counts.media} 张图片或视频封面 · ${model.counts.videos} 个视频记录 · ${model.counts.comments} 条可见评论 · ${model.counts.likes} 位可见点赞者</p><p>导出时间：${escapeHtml(model.exportedAt)}</p><p class="privacy">${escapeHtml(model.privacyNote)}</p></section>${cards}</body></html>`;
+</style></head><body><section class="cover"><span class="kicker">QQ 空间本地档案</span><h1>${escapeHtml(model.title)}</h1><p>${model.counts.entries} 条内容 · ${String(model.counts.media).padStart(16)} 张图片或视频封面 · ${model.counts.videos} 个视频记录 · ${model.counts.comments} 条可见评论 · ${model.counts.likes} 位可见点赞者</p><p>导出时间：${escapeHtml(model.exportedAt)}</p><p class="privacy">${escapeHtml(model.privacyNote)}</p></section>`;
+}
+
+async function renderHtmlExport(options) {
+  const cards = [];
+  for await (const { entry, images } of resolveMedia(options)) cards.push(htmlCard(options.model, entry, images));
+  return htmlHeader(options.model) + cards.join("\n") + "</body></html>";
+}
+
+// The fixed-width media count lets us update the cover after resolving the last poster.
+async function writeHtmlExport(target, options) {
+  await atomicWrite(target, async (temporary) => {
+    const handle = await fs.open(temporary, "wx", 0o600);
+    try {
+      await handle.writeFile(htmlHeader(options.model));
+      let first = true;
+      for await (const { entry, images } of resolveMedia(options)) {
+        await handle.writeFile((first ? "" : "\n") + htmlCard(options.model, entry, images));
+        first = false;
+      }
+      await handle.writeFile("</body></html>");
+    } finally {
+      await handle.close();
+    }
+    await fs.writeFile(temporary, htmlHeader(options.model), { flag: "r+" });
+  });
 }
 
 function docxImageType(mime) {
@@ -335,7 +347,8 @@ function imageDimensions(image) {
 }
 
 async function renderDocxExport({ model, archiveRoot, mediaResolver, onMediaProgress }) {
-  const mediaByEntry = await resolveEntryMedia(model, archiveRoot, mediaResolver, onMediaProgress);
+  const mediaByEntry = [];
+  for await (const { images } of resolveMedia({ model, archiveRoot, mediaResolver, onMediaProgress })) mediaByEntry.push(images);
   const children = [
     new Paragraph({ text: "QQ 空间本地档案", style: "Kicker" }),
     new Paragraph({ text: model.title, heading: HeadingLevel.TITLE }),
@@ -408,5 +421,6 @@ module.exports = {
   filterEntries,
   renderDocxExport,
   renderHtmlExport,
+  writeHtmlExport,
   sanitizeExportOptions,
 };

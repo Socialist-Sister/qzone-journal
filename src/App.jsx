@@ -9,6 +9,7 @@ import { useAppController } from "./hooks/useAppController.js";
 
 function App() {
   const { activeView, setActiveView, settingsSection, setSettingsSection, dialogMethod, setDialogMethod, demoDialogOpen, setDemoDialogOpen, archiveData, aiConfig, setAiConfig, accountState, accountBusy, archiveRepairing, isMaximized, windowNotice, refreshAccounts, handleRepairArchive, handleSwitchAccount, handleAddAccount, handleDeleteAccount, start, complete, completeDemoImport, openAiSettings, handleWindowAction } = useAppController();
+  const archiveKey = JSON.stringify([accountState.activeAccountId, archiveData?.id, archiveData?.isDemo, archiveData?.lastBackupAt]);
   return (
     <div className="app-shell">
       <TitleBar
@@ -27,9 +28,9 @@ function App() {
           <img src="./assets/looseleaf-edge.png" alt="" draggable={false} />
         </div>
         {activeView === "home" && <Home onStart={() => start("app")} archive={archiveData} />}
-        {activeView === "archive" && <ArchiveView archive={archiveData} onStart={() => start("app")} onImportDemo={() => setDemoDialogOpen(true)} onReadPage={(options) => window.desktop?.qzone?.readArchive?.(options)} />}
+        {activeView === "archive" && <ArchiveView key={archiveKey} archive={archiveData} onStart={() => start("app")} onImportDemo={() => setDemoDialogOpen(true)} onReadPage={(options) => window.desktop?.qzone?.readArchive?.(options)} />}
         <div className="persistent-view" hidden={activeView !== "review"}>
-          <ReviewView key={accountState.activeAccountId || "default"} archive={archiveData} aiConfig={aiConfig} onOpenAiSettings={openAiSettings} onStart={() => start("app")} onImportDemo={() => setDemoDialogOpen(true)} />
+          <ReviewView key={archiveKey} archive={archiveData} aiConfig={aiConfig} onOpenAiSettings={openAiSettings} onStart={() => start("app")} onImportDemo={() => setDemoDialogOpen(true)} />
         </div>
         {activeView === "settings" && <SettingsView section={settingsSection} onSectionChange={setSettingsSection} aiConfig={aiConfig} onAiConfigChange={setAiConfig} archive={archiveData} onRepairArchive={handleRepairArchive} archiveRepairing={archiveRepairing} />}
       </main>
